@@ -194,17 +194,21 @@ fun TasksScreen(repo: WbRepository) {
         if (scanning || queueStarting) return
         scanning = true
         scope.launch {
-            snackbar.runAction {
-                val res = repo.scanAll()
-                scanResult = res
-                val pending = if (res.pendingCount > 0) {
-                    res.pendingCount
-                } else {
-                    res.accounts.orEmpty().sumOf { it.growth?.size ?: 0 }
+            try {
+                snackbar.runAction {
+                    val res = repo.scanAll()
+                    scanResult = res
+                    val pending = if (res.pendingCount > 0) {
+                        res.pendingCount
+                    } else {
+                        res.accounts.orEmpty().sumOf { it.growth?.size ?: 0 }
+                    }
+                    if (pending > 0) "扫描完成：待办 $pending 项" else "扫描完成：暂无待办"
                 }
-                if (pending > 0) "扫描完成：待办 $pending 项" else "扫描完成：暂无待办"
+            } finally {
+                // 与 runQueue 同理：协程被取消时也要解锁按钮，否则「扫描中…」永久卡住。
+                scanning = false
             }
-            scanning = false
         }
     }
 
@@ -213,8 +217,14 @@ fun TasksScreen(repo: WbRepository) {
         if (queueStarting || scanning) return
         queueStarting = true
         scope.launch {
-            snackbar.runAction { queueStartMessage(repo.runQueue(conc)) }
-            queueStarting = false
+            try {
+                snackbar.runAction { queueStartMessage(repo.runQueue(conc)) }
+            } finally {
+                // 必须放 finally：runAction 内部虽吞掉了业务异常，但协程取消
+                // （切页/退出）会直接抛出，旧写法把复位写在后面，按钮就永久停在
+                // 「启动中…」且不可再点。用户看到的就是「执行不了」。
+                queueStarting = false
+            }
             queueLoader.refresh(quiet = true)
         }
     }

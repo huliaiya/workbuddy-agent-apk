@@ -242,6 +242,34 @@ else
     warn "用自动 clone 的源码构建会重新出现 “content blocked” WARN。发行包请用 -s 指向已打补丁的本地仓库。"
 fi
 
+# ── 3.5) 应用本仓库的网关补丁 ─────────────────────────────────────────────────
+# 为什么要有这一步：gateway 的行为缺陷（例如「扫描显示有待办、执行队列却说没有」）
+# 只能在 Go 源码里修，而本仓库不存放 Go 源码。补丁随仓库一起版本化，构建时打到
+# 上游源码上，既保证可复现，也让修复和 APK 的版本对得上。
+PATCH_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/gateway-patches"
+if [[ -d "$PATCH_DIR" ]]; then
+    shopt -s nullglob
+    patches=("$PATCH_DIR"/*.patch)
+    shopt -u nullglob
+    if ((${#patches[@]} > 0)); then
+        for pf in "${patches[@]}"; do
+            log "==> 应用网关补丁：$(basename -- "$pf")"
+            if command -v git >/dev/null 2>&1 && [[ -d "$SRC_DIR/.git" ]]; then
+                git -C "$SRC_DIR" apply --verbose "$pf" \
+                    || die 4 "补丁应用失败：$(basename -- "$pf")
+  修法：上游源码可能已变更（补丁上下文不匹配）。用 -s 指定匹配的源码版本，或更新该补丁。"
+            else
+                ( cd "$SRC_DIR" && patch -p1 --forward --batch < "$pf" ) \
+                    || die 4 "补丁应用失败：$(basename -- "$pf")
+  修法：同上；或安装 git 让脚本用 git apply（更能识别上下文）。"
+            fi
+        done
+        # 打补丁后 go build 会看到与上游不同的源码，记录已有 rev 之外再加一行，
+        # 免得事后分不清「这个 APK 的网关到底有没有修」。
+        printf 'gateway_patches=%s\n' "$(basename -- "${patches[@]}" | tr '\n' ',' )" >> "$TMP_WORK/provenance.txt"
+    fi
+fi
+
 [[ -f "$SRC_DIR/go.mod" ]] || warn "$SRC_DIR 下没有 go.mod：go build 需要 module 根目录，下一步很可能失败。"
 
 # 溯源：Go 源码的提交号打进日志（libwb2api.so 被 .gitignore 排除，

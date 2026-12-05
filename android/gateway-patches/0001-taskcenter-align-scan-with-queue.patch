@@ -1,0 +1,61 @@
+--- a/internal/panel/taskcenter.go
++++ b/internal/panel/taskcenter.go
+@@ -82,6 +82,14 @@
+ 			if a.IsEnterprise() {
+ 				return
+ 			}
++			// 与执行队列同口径：企业切换会话（token_source=enterprise_switch）上游会
++			// 静默丢弃行为事件（200 不计分），队列一律跳过。扫描若不跳过，就会出现
++			// 「扫描显示 6 项待办、点执行却说没有待办任务」——两边必须一致。
++			if a.IsEnterpriseSession() {
++				it.GrowthErr = "凭证为企业切换会话，成长任务不会计分；请在浏览器退出企业切换（个人身份）后重新登录"
++				log.Printf("panel: WARN 扫描跳过 uid=%s nickname=%q：企业切换会话", uid, a.Nickname)
++				return
++			}
+ 			if tasks, err := p.cfg.Upstream.ListTasks(a); err != nil {
+ 				it.GrowthErr = err.Error()
+ 			} else {
+@@ -204,6 +212,9 @@
+ 	states := p.cfg.Pool.List()
+ 
+ 	var accts []queueAccount
++	// 扫描期的失败要计数：全部账号都拉取失败时不能说"没有待办任务"——
++	// 那是把网络/鉴权故障伪装成"任务已完成"，用户只会反复点执行。
++	var scanErrs []string
+ 	var wg sync.WaitGroup
+ 	var mu sync.Mutex
+ 	for _, st := range states {
+@@ -258,6 +269,14 @@
+ 					sort.Slice(one.grow, func(i, j int) bool { // 按 autoActions 顺序（依赖前置）
+ 						return autoActionIndex(one.grow[i].TaskCode) < autoActionIndex(one.grow[j].TaskCode)
+ 					})
++				} else {
++					mu.Lock()
++					label := a.Nickname
++					if label == "" {
++						label = a.UID
++					}
++					scanErrs = append(scanErrs, fmt.Sprintf("%s: %v", label, err))
++					mu.Unlock()
+ 				}
+ 			}
+ 			if len(one.grow) > 0 {
+@@ -277,11 +296,17 @@
+ 		}
+ 	}
+ 	if len(items) == 0 {
+-		log.Printf("panel: 队列启动：无可执行待办（全部账号任务已完成）")
+ 		q.mu.Lock()
+ 		q.running = false
+ 		q.startedAt = time.Time{}
+ 		q.mu.Unlock()
++		if len(scanErrs) > 0 {
++			// 有账号拉取任务失败：不能报"没有待办任务"，否则用户以为是任务做完了。
++			log.Printf("panel: 队列启动失败：%d 个账号拉取任务出错，首个错误=%s", len(scanErrs), scanErrs[0])
++			msg := fmt.Sprintf("%d 个账号拉取任务失败，未启动队列：%s", len(scanErrs), scanErrs[0])
++			return false, 0, 0, msg
++		}
++		log.Printf("panel: 队列启动：无可执行待办（全部账号任务已完成）")
+ 		return false, 0, 0, "全部账号没有待办任务"
+ 	}
+ 
