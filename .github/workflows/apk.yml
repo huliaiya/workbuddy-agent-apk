@@ -1,0 +1,271 @@
+# =============================================================================
+# 出包工作流：Linux runner 上交叉编译 Go 网关 → 用 Gradle 打 release APK → 校验签名 → 上传/发布
+#
+# 与本地流程的对应关系见 android/BUILD-LINUX.md（里面还有失败排查表）。
+# 关键约束（不要随手改）：
+#   * 仓库**不含** android/app/src/main/jniLibs/**/*.so 与 assets/payload-dsh.zip，
+#     所以必须先在 runner 上跑 android/build_gateway.sh（否则 APK 里没有网关可执行文件）。
+#   * android/gradlew 在 tarball/部分导出方式下没有执行位 → 统一 chmod +x 后再跑。
+#   * release 构建用 debug 签名（android/app/build.gradle.kts:26），可直接安装但非正式签名。
+# =============================================================================
+name: Build APK
+
+on:
+  push:
+    # 分支推送只跑 build（便于迭代），release 由 tag 触发（见 release job 的 if）
+    branches: ['**']
+    tags: ['v*']
+  workflow_dispatch:
+
+# release job 需要创建 Release 并上传附件。
+# （build job 其实只需要 contents: read；如果要收紧权限，把 write 挪到 release job 上。）
+permissions:
+  contents: write
+
+# 同一分支/tag 只留最新一次构建，避免旧任务回写覆盖新产物。
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 与 android/app/build.gradle.kts 对齐：compileSdk = targetSdk = 35、JDK 17、Gradle 8.10.2
+  COMPILE_SDK: '35'
+  BUILD_TOOLS_VERSION: '35.0.0'
+  # README「前置条件」记录的验证版本，也是 runner 镜像默认 NDK（ANDROID_NDK_HOME 指向它）。
+  NDK_VERSION: '27.3.13750724'
+  GO_VERSION: '1.22.x'
+  JAVA_VERSION: '17'
+
+jobs:
+  build:
+    name: 构建 APK
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+    env:
+      # 可选：固定 debug keystore（base64 的 .keystore），用于让 CI 产物能覆盖安装历史 APK。
+      # 未配置该 secret 时下面的还原步骤自动跳过（AGP 会自己生成一把新钥匙）。
+      DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 解析版本号（用于产物命名 / 与 tag 对账）
+        id: meta
+        run: |
+          set -euo pipefail
+          GRADLE_FILE=android/app/build.gradle.kts
+          VERSION="$(sed -n 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -n1)"
+          VERSION_CODE="$(sed -n 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$GRADLE_FILE" | head -n1)"
+          if [ -z "$VERSION" ]; then
+            echo "::error::无法从 $GRADLE_FILE 解析 versionName；产物命名会失效，请检查该文件的写法。"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "APK 版本：$VERSION ($VERSION_CODE)"
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "v$VERSION" != "${GITHUB_REF_NAME}" ]; then
+            # 不致命：以 build.gradle.kts 为准（版本号由源码决定），但必须留痕，否则 Release 名和 tag 会对不上。
+            echo "::warning::tag ${GITHUB_REF_NAME} 与 versionName ${VERSION} 不一致，产物按 $VERSION 命名。"
+          fi
+
+      - name: 安装 JDK ${{ env.JAVA_VERSION }}（temurin）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: 安装 Go ${{ env.GO_VERSION }}
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          # 注意：本仓库**不含** Go 源码（网关源码在构建时才 clone 到临时目录），
+          # 因此 setup-go 找不到 go.sum，会打印 “Dependencies file is not found / no cache” 之类的
+          # 警告并跳过缓存 —— 这是预期行为，不是失败。真要缓存 Go module，需要在
+          # build_gateway.sh 的 clone 之后单独用 actions/cache 挂 ${{ 'GOMODCACHE' }}。
+          cache: true
+
+      # SDK 组件的安装方式：显式用 android-actions/setup-android@v3 + sdkmanager 安装，
+      # 而不是依赖 runner 镜像预装。原因：镜像升级会换默认 build-tools 版本，
+      # apksigner 的绝对路径随之中断（本工作流后面按版本号拼路径）。
+      # ubuntu-latest 镜像其实已预装 platform 35 / build-tools 35.0.0 / NDK 27.3，这两步基本是幂等空转。
+      - name: 准备 Android SDK 命令行工具
+        uses: android-actions/setup-android@v3
+
+      - name: 安装 SDK 组件（platform 35 / build-tools 35 / NDK r27）
+        run: |
+          set -euo pipefail
+          ( yes || true ) | sdkmanager --licenses > /dev/null 2>&1 || true
+          sdkmanager --install \
+            "platforms;android-${COMPILE_SDK}" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "platform-tools" \
+            "ndk;${NDK_VERSION}"
+          {
+            echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}"
+            echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/${NDK_VERSION}"
+          } >> "$GITHUB_ENV"
+
+      - name: 校验工具链版本（早失败点）
+        run: |
+          set -euo pipefail
+          java -version
+          go version
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          # 显式验证 NDK 的 clang wrapper 存在：缺它是网关交叉编译最常见的失败原因，
+          # 在这里报错比在 go build 里报 “exec: not found” 清楚得多。
+          ls -1 "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/" \
+            | grep -E '^(aarch64-linux-android21-clang|x86_64-linux-android21-clang)$'
+          "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" --version | head -n1
+
+      - name: 交叉编译 Go 网关 → jniLibs
+        run: |
+          set -euo pipefail
+          # NDK 由 ANDROID_NDK_HOME 自动发现；Go 源码未指定 → 脚本自动 clone 上游 panel 仓库。
+          # 发行包要“去掉 content blocked WARN”的话，步骤见 android/BUILD-LINUX.md（用 -s 指向打补丁的仓库）。
+          bash android/build_gateway.sh
+
+      # ───────────────────────────────────────────────────────────────────────
+      # 可选步骤：把 DSH 内核（node 运行时 + payload-dsh.zip）打进 APK —— **默认关闭**。
+      #
+      # 为什么默认关掉：
+      #   * android/dsh/pack_dsh.ps1 是 PowerShell/Windows 实现（路径里写的是 "android\app\..."，
+      #     依赖 $env:TEMP），在 Linux runner 上没有验证过，直接开会得到路径错误；
+      #   * 它首次运行要下载官方 payload（154 MB），CI 里每次都拉一遍很不划算。
+      #
+      # 不影响本工作流出包：不打包 DSH 时 APK 仍可编译、可安装、网关可用，
+      # 只是 DSH 页会在运行时显示“未找到 node（libdshnode.so）”一类的失败状态。
+      # 证据与完整说明见 android/BUILD-LINUX.md「不含 DSH 内核的降级路径」。
+      #
+      # 要出完整体，二选一：
+      #   A) 在 Windows 本地跑一次 pwsh android/dsh/pack_dsh.ps1，把产物提交进仓库
+      #      （jniLibs/arm64-v8a/libdshnode.so、同名依赖库、assets/payload-dsh.zip；
+      #       这些路径被 .gitignore 第 14/15 行排除，提交要 git add -f，仓库体积会涨到百 MB 级）；
+      #   B) 自己把 pack_dsh.ps1 移植成 bash 后，再打开下面这段（需要 runner 上装 pwsh 或 bash 版脚本）。
+      #
+      # - name: 打包 DSH 内核（可选，默认关闭）
+      #   if: vars.WB_PACK_DSH == 'true'
+      #   shell: pwsh
+      #   run: pwsh -NoProfile -File android/dsh/pack_dsh.ps1
+      # ───────────────────────────────────────────────────────────────────────
+
+      - name: 还原固定 debug.keystore（可选）
+        if: env.DEBUG_KEYSTORE_B64 != ''
+        run: |
+          set -euo pipefail
+          # release 用 debug 签名（android/app/build.gradle.kts:26）。AGP 默认在 ~/.android/debug.keystore
+          # 自动生成一把新钥匙，每个干净 runner 都不一样 → CI 产物的签名和 Windows 本地打的历史包不一致，
+          # 老用户无法覆盖安装。把固定 keystore 放进 secret 就能让签名稳定下来。
+          mkdir -p "$HOME/.android"
+          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
+          echo "已还原固定 debug.keystore（签名与历史版本一致，可覆盖安装）"
+
+      - name: 构建 release APK
+        run: |
+          set -euo pipefail
+          # tarball/部分导出方式会丢掉执行位，显式补上（否则 ./gradlew: Permission denied）。
+          chmod +x android/gradlew
+          cd android
+          ./gradlew --no-daemon assembleRelease
+
+      - name: 校验 APK 签名（apksigner）
+        run: |
+          set -euo pipefail
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK" || { echo "::error::assembleRelease 没有产出 $APK"; exit 1; }
+          APKSIGNER="$ANDROID_HOME/build-tools/${BUILD_TOOLS_VERSION}/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            # 兜底：取已安装的最新 build-tools（版本号排序，不是字典序）。
+            APKSIGNER="$(ls -1 "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)"
+          fi
+          echo "== apksigner: $APKSIGNER"
+          "$APKSIGNER" verify --print-certs "$APK"
+
+      - name: 产出 APK 与 SHA256SUMS
+        run: |
+          set -euo pipefail
+          APK_SRC=android/app/build/outputs/apk/release/app-release.apk
+          mkdir -p dist
+          NAME="WorkBuddy-${{ steps.meta.outputs.version }}.apk"
+          cp "$APK_SRC" "dist/$NAME"
+          # 与仓库既有 release/SHA256SUMS 保持同一格式：大写十六进制 + 两个空格 + 文件名
+          HASH="$(sha256sum "dist/$NAME" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
+          printf '%s  %s\n' "$HASH" "$NAME" > dist/SHA256SUMS
+          echo "== dist/$NAME ($(du -h "dist/$NAME" | cut -f1))"
+          echo "== SHA256 $HASH"
+          cat dist/SHA256SUMS
+          {
+            echo "### WorkBuddy ${{ steps.meta.outputs.version }}"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| APK | \`$NAME\` |"
+            echo "| 大小 | $(du -h "dist/$NAME" | cut -f1) |"
+            echo "| versionCode | ${{ steps.meta.outputs.version_code }} |"
+            echo "| SHA256 | \`$HASH\` |"
+            echo "| 签名 | debug keystore（可直接安装，非正式签名） |"
+            echo "| DSH 内核 | 看日志里的 \`[警告] 未发现 ... payload-dsh.zip\` —— 有这行就表示本包不含 DSH 内核 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 APK 与校验和
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorkBuddy-apk-${{ steps.meta.outputs.version }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: 发布 Release（仅 v* tag）
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码（只为读取 release/RELEASE_NOTES-*.md）
+        uses: actions/checkout@v4
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: WorkBuddy-apk-${{ needs.build.outputs.version }}
+          path: dist
+
+      - name: 选择发布说明（可选）
+        id: notes
+        run: |
+          set -euo pipefail
+          # 沿用仓库约定：release/RELEASE_NOTES-<版本>.md（两种命名都认，见 tools/publish-release.ps1）。
+          for cand in \
+            "release/RELEASE_NOTES-${GITHUB_REF_NAME}.md" \
+            "release/RELEASE_NOTES-${{ needs.build.outputs.version }}.md"; do
+            if [ -f "$cand" ]; then
+              echo "使用发布说明：$cand"
+              echo "body_path=$cand" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          # 与 tools/publish-release.ps1 不同：那边缺说明会直接报错，这里只留空正文，
+          # 避免“代码该发了但说明没写”把发布卡死。想要严格，就把下面 echo 换成 exit 1。
+          echo "::warning::没有找到 v${{ needs.build.outputs.version }} 的发布说明，Release 正文留空。"
+          echo "body_path=" >> "$GITHUB_OUTPUT"
+
+      - name: 创建 / 更新 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: WorkBuddy ${{ needs.build.outputs.version }}
+          body_path: ${{ steps.notes.outputs.body_path }}
+          draft: false
+          prerelease: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.apk
+            dist/SHA256SUMS
+          token: ${{ secrets.GITHUB_TOKEN }}

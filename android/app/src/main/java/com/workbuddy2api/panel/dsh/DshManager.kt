@@ -29,10 +29,13 @@ import java.util.regex.Pattern
  *  - node 二进制与其依赖库随 APK 打包进 jniLibs（libdshnode.so 等，Android 10+ 唯一合法 exec 位）；
  *  - 内核树（dshroot/dshhome/bin/runtime-etc）在 assets/payload-dsh.zip，首次启动解压到
  *    filesDir/dsh（约 28k 个文件、2~3 秒）；
- *  - 以独立进程运行 
-ode bin.js web --host 127.0.0.1 --port P --no-open`，
- *    从进程输出解析一次性 token URL 供 WebView 使用；
- *  - 模型提供方由用户在 DSH 控制台里配置为本地网关（http://127.0.0.1:7863/v1）。
+ *  - 以独立进程运行 `node bin.js web --host 127.0.0.1 --port P --no-open`，
+ *    从进程输出解析一次性 token URL 供 WebView 使用（控制台**固定绑回环**，只给同机 WebView 用）；
+ *  - 模型提供方由用户在 DSH 控制台里配置为本地网关，但 Base URL 不能固定成
+ *    `http://127.0.0.1:7863/v1`：网关配置文件里的 `listen` 可被改成 `0.0.0.0` 或局域网 IP，
+ *    那时回环地址不再可达，DSH 里照抄就会「连不上网关」。实际地址统一由
+ *    `gateway/GatewayStatus.kt` 里的 `GatewayAddress` 按「运行端口 + 配置 host」推导，
+ *    App 侧展示见 DSH 页右上角「网关接入信息」。
  */
 class DshManager private constructor(private val app: Application) {
 
@@ -223,6 +226,8 @@ class DshManager private constructor(private val app: Application) {
         )
         if (running != null) {
             reusedPid = running.pid.takeIf { it > 0 }
+            // 内核控制台固定绑回环（见 --host 127.0.0.1），这里用 127.0.0.1 是正确的；
+            // 与网关的 listen 无关，不要把它改成配置里的 host。
             tokenUrl = "http://127.0.0.1:${running.port}"
             // 不是本实例起的，没有一次性 token 可用 → 交给已建立的 cookie 会话。
             tokenConsumed = true

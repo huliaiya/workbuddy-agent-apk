@@ -63,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -77,6 +78,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.workbuddy2api.panel.dsh.DshManager
 import com.workbuddy2api.panel.dsh.DshManager.State
+import com.workbuddy2api.panel.gateway.GatewayAddress
+import com.workbuddy2api.panel.gateway.GatewayStatus
+import com.workbuddy2api.panel.gateway.LocalGatewayManager
 import com.workbuddy2api.panel.ui.components.AllFilesAccessBanner
 import com.workbuddy2api.panel.ui.components.LocalSnackbar
 import com.workbuddy2api.panel.ui.components.Mono
@@ -90,8 +94,8 @@ import kotlinx.coroutines.launch
 /**
  * DSH（DeepSeek Harness）内核控制台：独立 node 进程 + WebView。
  *
- * 模型提供方在 DSH 控制台内配置为本地网关：http://127.0.0.1:7863/v1
- * （API Key 见「设置 → 连接」）。
+ * 模型提供方在 DSH 控制台内配置为本地网关（Base URL 见右上角「网关接入信息」，
+ * 由 [GatewayAddress] 按当前运行端口 + 配置里的 `listen` 推导，不写死回环；API Key 见「设置 → 连接」）。
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -104,6 +108,13 @@ fun DshScreen(
 ) {
     val wb = LocalWbColors.current
     val state by manager.state.collectAsStateWithLifecycle()
+    // 网关的 OpenAI 兼容 Base URL：不能写死 http://127.0.0.1:7863/v1 —— `listen` 改成 0.0.0.0
+    // 或局域网 IP 后，DSH 里照抄回环地址就连不上；这里按运行端口 + 配置 host 实时推导。
+    val context = LocalContext.current
+    val gatewayStatus by LocalGatewayManager.get(context).status.collectAsStateWithLifecycle()
+    val gatewayV1 = remember(gatewayStatus) {
+        GatewayAddress.baseUrl(context, (gatewayStatus as? GatewayStatus.Running)?.port) + "/v1"
+    }
     var showLogs by remember { mutableStateOf(false) }
     var showInfo by remember { mutableStateOf(false) }
     // WebView 兼容自检（Chromium 版本）。页面底色不再走 Compose 状态：
@@ -157,6 +168,7 @@ fun DshScreen(
                 DshContent(
                     manager = manager,
                     state = state,
+                    gatewayV1 = gatewayV1,
                     onChromeMajor = { if (chromeMajor != it) chromeMajor = it },
                 )
             }
@@ -175,7 +187,7 @@ fun DshScreen(
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
             containerColor = wb.surface,
         ) {
-            GatewayInfoSheet(apiKey = gatewayApiKey, onClose = { showInfo = false })
+            GatewayInfoSheet(apiKey = gatewayApiKey, baseUrl = gatewayV1, onClose = { showInfo = false })
         }
     }
 
@@ -238,6 +250,7 @@ fun DshScreen(
 private fun DshContent(
     manager: DshManager,
     state: State,
+    gatewayV1: String,
     onChromeMajor: (Int) -> Unit,
 ) {
     val wb = LocalWbColors.current
@@ -300,12 +313,12 @@ private fun DshContent(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        else -> DshIdleCard(manager)
+        else -> DshIdleCard(manager, gatewayV1)
     }
 }
 
 @Composable
-private fun DshIdleCard(manager: DshManager) {
+private fun DshIdleCard(manager: DshManager, gatewayV1: String) {
     val wb = LocalWbColors.current
     val scope = rememberCoroutineScope()
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -319,8 +332,9 @@ private fun DshIdleCard(manager: DshManager) {
                 color = wb.ink2,
             )
             Spacer(Modifier.height(8.dp))
-            Mono("控制台: http://127.0.0.1:8300")
-            Mono("网关 API: http://127.0.0.1:7863/v1")
+            // 控制台固定绑回环（只给同机 WebView 用）；网关 API 则跟随 listen，必须推导。
+            Mono("控制台: http://127.0.0.1:8300（仅本机）")
+            Mono("网关 API: $gatewayV1")
             Spacer(Modifier.height(14.dp))
             WbButton(
                 text = "启动 DSH 内核",
@@ -334,7 +348,7 @@ private fun DshIdleCard(manager: DshManager) {
 
 /** 在 DSH 控制台里配置模型提供方所需的网关信息（可复制）。 */
 @Composable
-private fun GatewayInfoSheet(apiKey: String, onClose: () -> Unit) {
+private fun GatewayInfoSheet(apiKey: String, baseUrl: String, onClose: () -> Unit) {
     val wb = LocalWbColors.current
     val clipboard = LocalClipboardManager.current
     val snackbar = LocalSnackbar.current
@@ -349,8 +363,10 @@ private fun GatewayInfoSheet(apiKey: String, onClose: () -> Unit) {
             color = wb.ink3,
         )
         Spacer(Modifier.height(12.dp))
-        InfoCopyRow("Base URL", "http://127.0.0.1:7863/v1") {
-            clipboard.setText(AnnotatedString("http://127.0.0.1:7863/v1"))
+        // 不能写死 http://127.0.0.1:7863/v1：listen 改成 0.0.0.0 / 局域网 IP 后回环地址不再可用，
+        // 用户照抄就会「DSH 连不上网关」。baseUrl 由当前运行端口 + 配置 host 推导（通配→本机局域网 IP）。
+        InfoCopyRow("Base URL", baseUrl) {
+            clipboard.setText(AnnotatedString(baseUrl))
             scope.launch { snackbar.showSnackbar("已复制 Base URL") }
         }
         Spacer(Modifier.height(8.dp))
@@ -362,7 +378,8 @@ private fun GatewayInfoSheet(apiKey: String, onClose: () -> Unit) {
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            "提示：DSH 与网关都在本机，请勿把这些信息发到公网；换设备/重装后 API Key 会变。",
+            "提示：Base URL 取自网关当前监听的地址（只监听回环时就是本机地址，改成 0.0.0.0 后为局域网 IP）；" +
+                "仅本机使用时请勿把这些信息发到公网，换设备/重装后 API Key 会变。",
             style = MaterialTheme.typography.labelSmall,
             color = wb.ink3,
         )

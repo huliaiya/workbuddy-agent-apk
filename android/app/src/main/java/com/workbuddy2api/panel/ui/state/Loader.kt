@@ -35,9 +35,10 @@ sealed interface Loadable<out T> {
 /**
  * 手动刷新的最短「转圈」时间。
  *
- * 本地网关（127.0.0.1:7863）一次 `overview` 往往 10ms 内就返回，`refreshing` 在同一帧里
- * 从 `false → true → false`，Compose 只看到最终值：**下拉指示器一帧都没画出来，列表内容没变**，
+ * 本机网关（同一台手机上的进程，回环或局域网地址都一样快）一次 `overview` 往往 10ms 内就返回，
+ * `refreshing` 在同一帧里从 `false → true → false`，Compose 只看到最终值：**下拉指示器一帧都没画出来，列表内容没变**，
  * 用户看到的就是「下滑刷新 / 点刷新没反应」。给一个 400ms 的下限，让指示器真的转起来。
+ * （不写死 127.0.0.1:7863：网关监听地址可被改成 0.0.0.0 / 局域网 IP，延迟结论不受影响。）
  */
 private const val MIN_SPINNER_MS = 400L
 

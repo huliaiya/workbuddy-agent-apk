@@ -179,8 +179,11 @@ class GatewayService : Service() {
         )
         val status = LocalGatewayManager.get(this).status.value
         val text = when (status) {
+            // 不能写死「本地 127.0.0.1:port」：listen 可被改成 0.0.0.0 / 局域网 IP，
+            // 通知里必须显示真实监听地址，否则用户照着通知去连，从别的设备根本连不上。
             is GatewayStatus.Running ->
-                "本地 127.0.0.1:${status.port} 已就绪 · 锁屏保活中，Agent 与管理面板可直接使用"
+                "本地 " + GatewayAddress.authorityOf(this, status.port) +
+                    " 已就绪 · 锁屏保活中，Agent 与管理面板可直接使用"
             is GatewayStatus.Starting -> "正在启动本地网关…"
             is GatewayStatus.Failed -> "网关异常，正在自动恢复：" + status.message.take(60)
             GatewayStatus.Stopped -> "网关未运行，正在自动恢复…"

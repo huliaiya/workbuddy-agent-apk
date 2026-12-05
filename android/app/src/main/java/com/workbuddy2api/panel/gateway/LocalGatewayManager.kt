@@ -99,7 +99,21 @@ class LocalGatewayManager private constructor(private val app: Application) {
     suspend fun ensureRunning(): GatewayStatus {
         val p = process
         val current = _status.value
-        if (p != null && p.aliveCompat() && current is GatewayStatus.Running) return current
+        if (p != null && p.aliveCompat() && current is GatewayStatus.Running) {
+            // 配置文件可能被用户改过（监听地址 / api_key）：与运行中的状态不一致就重启，
+            // 否则界面会用旧 key 调新网关，表现为「改完 key 就连不上」。
+            val config = configFile()
+            val savedKey = readString(config, "api_key").orEmpty()
+            val savedListen = readListen(config)
+            val changed = savedListen == null
+                || savedListen.port != current.port
+                || (savedKey.isNotEmpty() && savedKey != current.apiKey)
+            if (!changed) return current
+            Log.i(TAG, "ensureRunning：配置已变更（listen/api_key），重启网关")
+            stop()
+            Thread.sleep(200)
+            return start()
+        }
         if (current is GatewayStatus.Starting) return current
         Log.i(TAG, "ensureRunning：网关不在运行，重新拉起")
         return start()
@@ -130,18 +144,21 @@ class LocalGatewayManager private constructor(private val app: Application) {
 
         val config = ensureConfig()
         val key = readString(config, "api_key").orEmpty()
-        var port = readPort(config)
-        if (port <= 0) return GatewayStatus.Failed("配置文件里的 listen 端口无效")
+        val listen = readListen(config)
+            ?: return GatewayStatus.Failed("配置文件里的 listen 无效（应形如 127.0.0.1:7863 或 0.0.0.0:7863）")
+        var current = listen
+        var port = listen.port
 
-        // 端口已被占用：若占用者就是上次遗留的本网关，直接接管；否则换空闲端口并写回配置。
-        if (ping(port)) {
-            if (isOurGateway(port)) {
+        // 端口已被占用：若占用者就是上次遗留的本网关，直接接管；否则换空闲端口并写回配置（保留原 host）。
+        if (ping(current.probeAuthority, port)) {
+            if (isOurGateway(current.probeAuthority, port)) {
                 runCatching { GatewayService.start(app) }
                 return GatewayStatus.Running(port, key)
             }
             val newPort = pickPort()
             if (newPort == port) return GatewayStatus.Failed("端口 $port 已被其它程序占用")
-            rewritePort(config, newPort)
+            rewritePort(config, Listen(current.host, newPort))
+            current = Listen(current.host, newPort)
             port = newPort
         }
 
@@ -177,7 +194,7 @@ class LocalGatewayManager private constructor(private val app: Application) {
         pumpLog(p, log)
         watchExit(p)
 
-        if (!waitHealthy(p, port)) {
+        if (!waitHealthy(p, current.probeAuthority, port)) {
             val tail = logTail(16)
             p.killCompat()
             process = null
@@ -351,9 +368,30 @@ class LocalGatewayManager private constructor(private val app: Application) {
         kotlinx.serialization.json.Json.parseToJsonElement(cfg.readText()).jsonObject[key]?.jsonPrimitive?.contentOrNull
     }.getOrNull()
 
-    private fun readPort(cfg: File): Int {
-        val listen = readString(cfg, "listen") ?: return 0
-        return listen.substringAfterLast(':').toIntOrNull() ?: 0
+    /** 配置里的 listen（支持 `host:port`、`[::]:port`、`:port`、`0.0.0.0:port`）。 */
+    internal data class Listen(val host: String, val port: Int) {
+        /** 探测用什么地址：通配地址回落到回环，否则用配置里的 host。 */
+        val probeHost: String
+            get() = when (host) {
+                "", "0.0.0.0", "::", "[::]", "*" -> "127.0.0.1"
+                else -> host
+            }
+
+        /** 拼 URL 时 IPv6 需要方括号。 */
+        val probeAuthority: String
+            get() = if (probeHost.contains(':')) "[$probeHost]" else probeHost
+    }
+
+    private fun readListen(cfg: File): Listen? {
+        val raw = readString(cfg, "listen")?.trim() ?: return null
+        if (raw.isEmpty()) return null
+        val idx = raw.lastIndexOf(':')
+        if (idx < 0) return null
+        val port = raw.substring(idx + 1).toIntOrNull() ?: return null
+        if (port <= 0 || port > 65535) return null
+        var host = raw.substring(0, idx)
+        if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length - 1)
+        return Listen(host, port)
     }
 
     private fun pickPort(): Int {
@@ -387,8 +425,8 @@ class LocalGatewayManager private constructor(private val app: Application) {
 
 
     /** 端口上跑的是不是本网关（/healthz 的 service 字段 = workbuddy2api）。 */
-    private fun isOurGateway(port: Int): Boolean = runCatching {
-        val conn = URL("http://127.0.0.1:$port$HEALTH_PATH").openConnection() as HttpURLConnection
+    private fun isOurGateway(host: String, port: Int): Boolean = runCatching {
+        val conn = URL("http://$host:$port$HEALTH_PATH").openConnection() as HttpURLConnection
         conn.connectTimeout = 600
         conn.readTimeout = 900
         conn.requestMethod = "GET"
@@ -401,28 +439,29 @@ class LocalGatewayManager private constructor(private val app: Application) {
     }.getOrDefault(false)
 
     /** 把配置里的 listen 改成新端口（保留其余字段）。 */
-    private fun rewritePort(config: File, port: Int) {
+    private fun rewritePort(config: File, listen: Listen) {
         runCatching {
             val root = kotlinx.serialization.json.Json.parseToJsonElement(config.readText()).jsonObject
+            val hostPart = if (listen.host.contains(':')) "[${listen.host}]" else listen.host
             val updated = JsonObject(
-                root + ("listen" to kotlinx.serialization.json.JsonPrimitive("127.0.0.1:$port")),
+                root + ("listen" to kotlinx.serialization.json.JsonPrimitive("$hostPart:${listen.port}")),
             )
             config.writeText(updated.toString())
         }
     }
-    private fun waitHealthy(p: Process, port: Int): Boolean {
+    private fun waitHealthy(p: Process, host: String, port: Int): Boolean {
         val deadline = System.currentTimeMillis() + 20_000
         while (System.currentTimeMillis() < deadline) {
             if (!p.aliveCompat()) return false
-            if (ping(port)) return true
+            if (ping(host, port)) return true
             Thread.sleep(300)
         }
         // 最后一次机会：慢设备首次启动可能要初始化状态文件
-        return p.aliveCompat() && ping(port)
+        return p.aliveCompat() && ping(host, port)
     }
 
-    private fun ping(port: Int): Boolean = runCatching {
-        val conn = URL("http://127.0.0.1:$port$HEALTH_PATH").openConnection() as HttpURLConnection
+    private fun ping(host: String, port: Int): Boolean = runCatching {
+        val conn = URL("http://$host:$port$HEALTH_PATH").openConnection() as HttpURLConnection
         conn.connectTimeout = 600
         conn.readTimeout = 900
         conn.requestMethod = "GET"

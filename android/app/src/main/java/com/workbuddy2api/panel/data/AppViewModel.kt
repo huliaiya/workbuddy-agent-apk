@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import com.workbuddy2api.panel.gateway.GatewayAddress
 
 /**
  * 应用级状态：连接会话 + 当前仓库 + 内置网关 + Agent 客户端。
@@ -167,7 +168,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             if (st is GatewayStatus.Running) {
                 val url = localUrl(st.port)
                 val cur = _session.value ?: s
-                if (cur.serverUrl != url) attachSession(url, st.apiKey, local = true, cur)
+                // 端口变了、或配置文件里的 api_key 被改过（网关重启后用新 key），都要重新挂载，
+                // 否则界面继续拿旧 key 打新网关，表现为「改完 key 就连不上」。
+                if (cur.serverUrl != url || cur.apiKey != st.apiKey) {
+                    attachSession(url, st.apiKey, local = true, cur)
+                }
             }
         }
     }
@@ -227,7 +232,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _agentClient.value = OpenAiClient(url, key)
     }
 
-    private fun localUrl(port: Int): String = "http://127.0.0.1:$port"
+    /**
+     * 会话 base：
+     * - listen 是通配（0.0.0.0/[::]）→ 用回环，最稳；
+     * - listen 是具体局域网 IP → 必须用那个 IP，否则网关只绑该地址时面板自己都连不上。
+     * 推导逻辑统一放在 [GatewayAddress]，避免这里再写死回环。
+     */
+    private fun localUrl(port: Int): String = GatewayAddress.dialBaseUrl(getApplication(), port)
 
     private fun closeRepo() {
         val current = _repo.value

@@ -29,12 +29,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -43,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.workbuddy2api.panel.data.AppViewModel
+import com.workbuddy2api.panel.gateway.GatewayAddress
 import com.workbuddy2api.panel.gateway.GatewayStatus
 import com.workbuddy2api.panel.data.normalizeServerUrl
 import com.workbuddy2api.panel.ui.components.WbButton
@@ -63,6 +66,7 @@ fun ConnectScreen(vm: AppViewModel) {
     val error by vm.connectError.collectAsStateWithLifecycle()
     val session by vm.session.collectAsStateWithLifecycle()
     val gw by vm.gatewayStatus.collectAsStateWithLifecycle()
+    val context = LocalContext.current
     val focus = LocalFocusManager.current
 
     var url by rememberSaveable { mutableStateOf("") }
@@ -120,11 +124,21 @@ fun ConnectScreen(vm: AppViewModel) {
             )
             Spacer(Modifier.height(32.dp))
 
-            val gwText = when (val g = gw) {
-                is GatewayStatus.Starting -> g.message
-                is GatewayStatus.Running -> "网关已就绪：127.0.0.1:${g.port}"
-                is GatewayStatus.Failed -> g.message
-                else -> null
+            // 用 remember 缓存：输入框每敲一个字都会重组，不能每次都去读配置 / 枚举网卡。
+            val gwText = remember(gw) {
+                when (val g = gw) {
+                    is GatewayStatus.Starting -> g.message
+                    // 不能写死 127.0.0.1：listen 改成 0.0.0.0 / 局域网 IP 后，这里必须显示真实监听地址。
+                    is GatewayStatus.Running -> "网关已就绪：" + GatewayAddress.authorityOf(context, g.port)
+                    is GatewayStatus.Failed -> g.message
+                    else -> null
+                }
+            }
+            // 只有真的对外监听（0.0.0.0 / 局域网 IP）时才给「局域网可访问」地址；
+            // 默认只监听回环时别的设备连不上，不能误导用户。
+            val shareUrl = remember(gw) {
+                val g = gw
+                if (g is GatewayStatus.Running) GatewayAddress.sharedBaseUrl(context, g.port) else null
             }
             WbCard(Modifier.fillMaxWidth()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -149,6 +163,15 @@ fun ConnectScreen(vm: AppViewModel) {
                         gwText,
                         style = MaterialTheme.typography.bodySmall,
                         color = if (gw is GatewayStatus.Failed) wb.bad else wb.ink3,
+                    )
+                }
+                if (shareUrl != null) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "局域网可访问：$shareUrl/v1",
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = wb.ink3,
                     )
                 }
             }
@@ -229,6 +252,8 @@ fun ConnectScreen(vm: AppViewModel) {
                 Spacer(Modifier.width(6.dp))
                 Text(
                     "地址示例：http://10.0.0.5:7863；同一局域网内可直接用内网 IP。\n" +
+                        "想让别的设备连本机网关：把网关配置里的 listen 改成 0.0.0.0:7863（或本机局域网 IP），" +
+                        "保存后会提示重启，重启后用手机上显示的局域网地址访问。\n" +
                         "支持 http / https，App 不会把密钥上传到其他服务。",
                     style = MaterialTheme.typography.bodySmall,
                     color = wb.ink3,

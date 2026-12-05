@@ -1,5 +1,6 @@
 package com.workbuddy2api.panel.ui.settings
 
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -32,6 +33,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.workbuddy2api.panel.gateway.GatewayAddress
+import com.workbuddy2api.panel.gateway.GatewayStatus
+import com.workbuddy2api.panel.gateway.LocalGatewayManager
 import com.workbuddy2api.panel.data.ConfigEnvelope
 import com.workbuddy2api.panel.data.ConfigSaveResult
 import com.workbuddy2api.panel.data.WbHttpException
@@ -191,6 +195,7 @@ private fun configErrorText(e: Throwable): String = when (e) {
  */
 @Composable
 fun ConfigScreen(repo: WbRepository, onBack: () -> Unit) {
+    val context = LocalContext.current
     val colors = LocalWbColors.current
     val loader = rememberLoader(repo) { repo.config() }
     // 作用域放在外层：保存成功后表单会被重新 key 掉，内层的手势作用域会随之取消，
@@ -361,11 +366,33 @@ private fun ConfigForm(
                 snackbar.showSnackbar(saved.error.ifBlank { "保存失败，请检查配置内容" })
                 return@launch
             }
-            val restart = saved.restartRequired.orEmpty().filter { it.isNotBlank() }
+            val restart = saved.restartRequired.orEmpty().filter { it.isNotBlank() }.toMutableList()
+            // api_key / listen 改动后网关进程不会自己重读配置，必须重启本地网关，
+            // 并让会话拿到新 key，否则界面会继续用旧 key 调用新网关（401 / 看似「起不来」）。
+            val touchedLocal = patch.containsKey("api_key") || patch.containsKey("listen")
+            // 不能只用 serverLabel.startsWith("127.0.0.1") 判断「是不是本地网关」：listen 改成
+            // 0.0.0.0 或局域网 IP 后，label 就不再以回环开头，重启会被跳过——保存显示成功但配置不生效。
+            // 因此再补一条：与当前配置推导出的 host:port 相同也算本地网关。
+            val localAuthority = GatewayAddress.authorityOf(
+                context,
+                (LocalGatewayManager.get(context).status.value as? GatewayStatus.Running)?.port,
+            )
+            val localGateway = repo.serverLabel.let { label ->
+                label.startsWith("127.0.0.1") || label.startsWith("localhost") || label == localAuthority
+            }
+            if (touchedLocal && localGateway) {
+                if (!restart.contains("api_key") && patch.containsKey("api_key")) restart += "api_key"
+                if (!restart.contains("listen") && patch.containsKey("listen")) restart += "listen"
+                try {
+                    LocalGatewayManager.get(context).restart()
+                } catch (e: Exception) {
+                    inlineError = "配置已保存，但本地网关重启失败：${e.message ?: e.javaClass.simpleName}"
+                }
+            }
             // 先重载拿到落盘后的最新配置，再提示结果。
             onReload()
             snackbar.showSnackbar(
-                if (restart.isEmpty()) "已保存" else "已保存；重启后生效：" + restart.joinToString("、"),
+                if (restart.isEmpty()) "已保存" else "已保存；已重启本地网关让其生效：" + restart.joinToString("、"),
             )
         }
     }
