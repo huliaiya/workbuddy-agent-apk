@@ -195,7 +195,6 @@ private fun configErrorText(e: Throwable): String = when (e) {
  */
 @Composable
 fun ConfigScreen(repo: WbRepository, onBack: () -> Unit) {
-    val context = LocalContext.current
     val colors = LocalWbColors.current
     val loader = rememberLoader(repo) { repo.config() }
     // 作用域放在外层：保存成功后表单会被重新 key 掉，内层的手势作用域会随之取消，
@@ -255,6 +254,8 @@ private fun ConfigForm(
 ) {
     val colors = LocalWbColors.current
     val snackbar = LocalSnackbar.current
+    // save() 里改完 api_key/listen 要重启本地网关，所以这里需要 Context
+    val context = LocalContext.current
 
     val base = remember { envelope.config ?: JsonObject(emptyMap()) }
 
