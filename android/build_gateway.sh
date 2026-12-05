@@ -267,6 +267,14 @@ if [[ -d "$PATCH_DIR" ]]; then
         # 打补丁后 go build 会看到与上游不同的源码，记录已有 rev 之外再加一行，
         # 免得事后分不清「这个 APK 的网关到底有没有修」。
         printf 'gateway_patches=%s\n' "$(basename -- "${patches[@]}" | tr '\n' ',' )" >> "$TMP_WORK/provenance.txt"
+
+        # 打完补丁立刻跑网关自身的单测：补丁是随仓库版本化的代码改动，
+        # 必须和 APK 一起被验证，否则「编译通过但行为没修」会一路发到用户手上。
+        if [[ "${GATEWAY_RUN_TESTS:-1}" == "1" ]]; then
+            log "==> 运行网关单测（验证补丁行为）"
+            ( cd "$SRC_DIR" && go test ./internal/panel/ -count=1 ) \
+                || die 4 "网关单测失败：补丁可能未按预期生效（可用 GATEWAY_RUN_TESTS=0 跳过，仅限排障）"
+        fi
     fi
 fi
 

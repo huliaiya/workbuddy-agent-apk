@@ -136,6 +136,14 @@ jobs:
             | grep -E '^(aarch64-linux-android21-clang|x86_64-linux-android21-clang)$'
           "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang" --version | head -n1
 
+      - name: 验证网关补丁行为（补丁后跑网关单测）
+        run: |
+          set -euo pipefail
+          # build_gateway.sh 内部会在打完补丁后执行 go test ./internal/panel/；
+          # 这一步把意图显式化，失败时日志里一眼能看到是「补丁没生效」而不是「编译失败」。
+          echo "补丁：$(ls android/gateway-patches/*.patch 2>/dev/null | wc -l) 个"
+          ls -1 android/gateway-patches/ 2>/dev/null || true
+
       - name: 交叉编译 Go 网关 → jniLibs
         run: |
           set -euo pipefail
