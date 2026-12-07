@@ -190,10 +190,14 @@ jobs:
             echo "修法：仓库 Settings → Secrets and variables → Actions，加 DEBUG_KEYSTORE_B64（base64 的 .p12/.jks）。"
             exit 1
           fi
-          mkdir -p "$HOME/.android"
-          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-          ls -l "$HOME/.android/debug.keystore"
-          echo "已还原固定 debug.keystore（所有构建签名一致，可覆盖安装）"
+          # 写到 build.gradle.kts 里 signingConfigs.forkDebug 指定的位置。
+          printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > android/app/workbuddy-debug.p12
+          ls -l android/app/workbuddy-debug.p12
+          # 顺带校验一下这把钥匙的指纹，方便和上一版产物对账。
+          keytool -list -v -keystore android/app/workbuddy-debug.p12 \
+            -storepass android -storetype PKCS12 2>/dev/null \
+            | grep -E "SHA256:|Alias name:" || true
+          echo "已还原固定签名 keystore（所有构建签名一致，可覆盖安装）"
 
       - name: 构建 release APK
         run: |
@@ -201,7 +205,9 @@ jobs:
           # tarball/部分导出方式会丢掉执行位，显式补上（否则 ./gradlew: Permission denied）。
           chmod +x android/gradlew
           cd android
-          ./gradlew --no-daemon assembleRelease
+          # --no-build-cache：packageRelease 的产物包含签名，缓存命中会直接复用旧签名的
+          # APK（表现为「换了 keystore 指纹却没变」）。签名相关任务必须每次重做。
+          ./gradlew --no-daemon --no-build-cache assembleRelease
 
       - name: 校验 APK 签名（apksigner）
         run: |

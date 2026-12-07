@@ -25,3 +25,8 @@ Thumbs.db
 
 # ---- 本地文档（不随仓库上传）----
 docs/
+
+# 固定签名 keystore（由 CI 从 DEBUG_KEYSTORE_B64 还原，绝不入库）
+android/app/workbuddy-debug.p12
+android/app/*.jks
+android/app/*.keystore

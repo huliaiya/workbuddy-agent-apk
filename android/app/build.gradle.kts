@@ -19,11 +19,25 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
 
+    // 固定签名的 keystore：由 CI 从 DEBUG_KEYSTORE_B64（secret 或仓库变量）还原到
+    // android/app/workbuddy-debug.p12。不再用 AGP 的 debug 签名默认行为——
+    // 它依赖 ~/.android/debug.keystore，且在 Gradle 构建缓存命中时会直接复用旧签名的
+    // packageRelease 产物，导致「keystore 换了但指纹没变 / 每次构建指纹都不同」。
+    signingConfigs {
+        create("forkDebug") {
+            storeFile = file("workbuddy-debug.p12")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+            storeType = "PKCS12"
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // 本地可分发的 release 包：暂用 debug 签名，正式上架请替换为自己的 keystore。
-            signingConfig = signingConfigs.getByName("debug")
+            // 本地可分发的 release 包：用固定 keystore 签名，保证历次构建可覆盖安装。
+            signingConfig = signingConfigs.getByName("forkDebug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
