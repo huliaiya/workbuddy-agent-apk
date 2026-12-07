@@ -67,6 +67,7 @@ import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import java.io.IOException
+import java.util.LinkedHashSet
 
 /** 美化输出用：只在「高级 JSON」里生成人类可读的缩进文本，不参与网络请求。 */
 private val PRETTY_JSON = Json { prettyPrint = true }
@@ -286,6 +287,10 @@ private fun ConfigForm(
 
     // ── 其他 ────────────────────────────────────────────────
     var stickyEnabled by remember { mutableStateOf(base.boolAt("session_sticky.enabled", true)) }
+    // Redis（Upstash）：表单此前完全没有这两个字段，只能去高级 JSON 里手写，
+    // 用户根本看不到「在哪里配」。空 url = 纯内存模式（Noop），功能照常。
+    var upstashUrl by remember { mutableStateOf(base.strAt("upstash.url")) }
+    var upstashToken by remember { mutableStateOf(base.strAt("upstash.token")) }
     var clientInfo by remember { mutableStateOf(base.boolAt("logging.request_client_info", false)) }
     var sanitizeFingerprints by remember {
         mutableStateOf(base.boolAt("features.sanitize_blacklist_fingerprints", false))
@@ -322,6 +327,12 @@ private fun ConfigForm(
         patch = patch.putPath("pool.expiring_soon", textPrimitive(expiringSoon, "即将过期阈值"))
         patch = patch.putPath("cooldown.soft_rate", textPrimitive(softRate, "软限流冷却"))
         patch = patch.putPath("cooldown.soft_rate_max", textPrimitive(softRateMax, "软限流冷却上限"))
+
+        // Redis：upstash.* 属于装配期依赖，网关只会在启动时读取，改完必须重启才生效，
+        // 所以 save() 在本地网关模式下会自动重启（见下方 restart 分支），否则会出现
+        // 「保存显示成功、服务信息里 Redis 仍是未启用」。
+        patch = patch.putPath("upstash.url", JsonPrimitive(upstashUrl.trim()))
+        patch = patch.putPath("upstash.token", JsonPrimitive(upstashToken.trim()))
 
         patch = patch.putPath("session_sticky.enabled", JsonPrimitive(stickyEnabled))
         patch = patch.putPath("logging.request_client_info", JsonPrimitive(clientInfo))
@@ -367,10 +378,27 @@ private fun ConfigForm(
                 snackbar.showSnackbar(saved.error.ifBlank { "保存失败，请检查配置内容" })
                 return@launch
             }
-            val restart = saved.restartRequired.orEmpty().filter { it.isNotBlank() }.toMutableList()
-            // api_key / listen 改动后网关进程不会自己重读配置，必须重启本地网关，
-            // 并让会话拿到新 key，否则界面会继续用旧 key 调用新网关（401 / 看似「起不来」）。
-            val touchedLocal = patch.containsKey("api_key") || patch.containsKey("listen")
+            // 服务端返回的 restart_required 是「静态全量清单」：只要 listen/auth_dir 等字段
+            // 有值就会列出来，并不代表这次真的改到了它。直接照单重启会导致「每次保存都重启
+            // 网关」（掉线 + 打断在途请求）。所以这里只认「patch 里显式设置了、且值确实变了」
+            // 的那几项。
+            val declaredRestart = saved.restartRequired.orEmpty().filter { it.isNotBlank() }
+            val touched = LinkedHashSet<String>()
+            for (field in declaredRestart) {
+                // field 可能是 "upstash"（整段）或 "upstream.timeout_seconds"（具体路径）。
+                val inPatch = patch.at(field) != null
+                if (inPatch && patch.at(field) != base.at(field)) touched += field
+            }
+            // upstash 的启用/停用都要重启：清空地址时服务端不再把 upstash 列进清单，
+            // 但这时恰恰需要重启才能退回纯内存模式。
+            val upstashUrlChanged = patch.at("upstash.url") != base.at("upstash.url")
+            val upstashTokenChanged = patch.at("upstash.token") != base.at("upstash.token")
+            if (upstashUrlChanged || upstashTokenChanged) touched += "upstash"
+            // api_key / listen 服务端不一定列进来，但同样必须重启才生效。
+            if (patch.at("api_key") != base.at("api_key")) touched += "api_key"
+            if (patch.at("listen") != base.at("listen")) touched += "listen"
+            val restart = touched.toList()
+
             // 不能只用 serverLabel.startsWith("127.0.0.1") 判断「是不是本地网关」：listen 改成
             // 0.0.0.0 或局域网 IP 后，label 就不再以回环开头，重启会被跳过——保存显示成功但配置不生效。
             // 因此再补一条：与当前配置推导出的 host:port 相同也算本地网关。
@@ -381,9 +409,9 @@ private fun ConfigForm(
             val localGateway = repo.serverLabel.let { label ->
                 label.startsWith("127.0.0.1") || label.startsWith("localhost") || label == localAuthority
             }
-            if (touchedLocal && localGateway) {
-                if (!restart.contains("api_key") && patch.containsKey("api_key")) restart += "api_key"
-                if (!restart.contains("listen") && patch.containsKey("listen")) restart += "listen"
+            // 本地网关：凡是"需重启才生效"的改动一律自动重启（Redis 就在这里生效），
+            // 用户不必知道哪些字段是装配期依赖，也不需要找重启入口（手机上根本没有）。
+            if (restart.isNotEmpty() && localGateway) {
                 try {
                     LocalGatewayManager.get(context).restart()
                 } catch (e: Exception) {
@@ -392,8 +420,14 @@ private fun ConfigForm(
             }
             // 先重载拿到落盘后的最新配置，再提示结果。
             onReload()
+            val label = restart.joinToString("、")
             snackbar.showSnackbar(
-                if (restart.isEmpty()) "已保存" else "已保存；已重启本地网关让其生效：" + restart.joinToString("、"),
+                when {
+                    restart.isEmpty() -> "已保存"
+                    localGateway -> "已保存；已自动重启本地网关，以下配置已生效：" + label
+                    // 连的是远程实例：手机上重启不了别人的进程，只能如实提示。
+                    else -> "已保存；以下配置需重启服务端进程才生效：" + label
+                },
             )
         }
     }
@@ -585,6 +619,42 @@ private fun ConfigForm(
                 label = "软限流冷却上限",
                 placeholder = "2h",
                 modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
+        Spacer(Modifier.height(WbDimens.gap))
+
+        // ── Redis（Upstash）──────────────────────────────────────
+        SectionHeader(
+            title = "Redis（Upstash）",
+            subtitle = "多实例共享状态 / 会话粘滞；留空即纯内存单机模式",
+        )
+        WbCard {
+            WbTextField(
+                value = upstashUrl,
+                onValueChange = { upstashUrl = it },
+                label = "Upstash 地址",
+                placeholder = "rediss://default:<token>@xxx.upstash.io:6379 或 xxx.upstash.io",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            WbTextField(
+                value = upstashToken,
+                onValueChange = { upstashToken = it },
+                label = "Upstash Token",
+                password = true,
+                placeholder = "地址里已含 token 时可留空",
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = if (upstashUrl.isBlank()) {
+                    "当前：未启用（单机内存模式）。填了地址并保存后会自动重启本地网关，立即生效。"
+                } else {
+                    "当前：已填地址，保存后将自动重启本地网关以启用 Redis。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.ink3,
             )
         }
 
