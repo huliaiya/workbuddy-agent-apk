@@ -46,7 +46,10 @@ jobs:
     env:
       # 可选：固定 debug keystore（base64 的 .keystore），用于让 CI 产物能覆盖安装历史 APK。
       # 未配置该 secret 时下面的还原步骤自动跳过（AGP 会自己生成一把新钥匙）。
-      DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 }}
+      # 固定签名的 keystore（base64 的 PKCS#12）。优先 secret；没有就回落到仓库变量。
+      # 为什么必须固定：release 用 AGP 的 debug 签名配置，干净 runner 每次都会新生成
+      # ~/.android/debug.keystore → 每个包的签名指纹都不同 → 覆盖安装直接失败。
+      DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_B64 || vars.DEBUG_KEYSTORE_B64 }}
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -175,16 +178,22 @@ jobs:
       #   run: pwsh -NoProfile -File android/dsh/pack_dsh.ps1
       # ───────────────────────────────────────────────────────────────────────
 
-      - name: 还原固定 debug.keystore（可选）
-        if: env.DEBUG_KEYSTORE_B64 != ''
+      - name: 还原固定 debug.keystore
         run: |
           set -euo pipefail
-          # release 用 debug 签名（android/app/build.gradle.kts:26）。AGP 默认在 ~/.android/debug.keystore
-          # 自动生成一把新钥匙，每个干净 runner 都不一样 → CI 产物的签名和 Windows 本地打的历史包不一致，
-          # 老用户无法覆盖安装。把固定 keystore 放进 secret 就能让签名稳定下来。
+          # release 用 debug 签名（android/app/build.gradle.kts:26）。AGP 若找不到
+          # ~/.android/debug.keystore 就在当前机器上现生成一把——每个干净 runner 的都不同，
+          # 于是每个发布包的签名指纹都变，用户无法覆盖安装（"签名怎么变了安装不了"）。
+          # 这里从 secret（或仓库变量）还原同一把 keystore，保证所有构建签名一致。
+          if [ -z "${DEBUG_KEYSTORE_B64:-}" ]; then
+            echo "::error::缺少 DEBUG_KEYSTORE_B64（仓库 secret 或变量），构建出来的包签名会每次不同、无法覆盖安装。"
+            echo "修法：仓库 Settings → Secrets and variables → Actions，加 DEBUG_KEYSTORE_B64（base64 的 .p12/.jks）。"
+            exit 1
+          fi
           mkdir -p "$HOME/.android"
           printf '%s' "$DEBUG_KEYSTORE_B64" | base64 -d > "$HOME/.android/debug.keystore"
-          echo "已还原固定 debug.keystore（签名与历史版本一致，可覆盖安装）"
+          ls -l "$HOME/.android/debug.keystore"
+          echo "已还原固定 debug.keystore（所有构建签名一致，可覆盖安装）"
 
       - name: 构建 release APK
         run: |
