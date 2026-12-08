@@ -1,0 +1,227 @@
+--- a/internal/panel/import.go
++++ b/internal/panel/import.go
+@@ -34,6 +34,57 @@
+ 	LastUsed      int64  `json:"last_used"`
+ }
+ 
++// importAccount 兼容两种凭证输入格式：
++//
++//  1. cockpit tools 的扁平形：[{"uid":"u1","access_token":"at","refresh_token":"rt",...}]
++//     —— expires_at 是**毫秒**时间戳。
++//  2. 网关自己导出 / auths/*.json 的嵌套形：
++//     {"auth":{"accessToken":"at","refreshToken":"rt","expiresAt":<秒>},"account":{"uid":"u1"}}
++//     —— expiresAt 是**秒**。
++//
++// 为什么必须兼容：导出与导入的格式此前不一致（嵌套 vs 扁平），于是「导出 → 卸载重装 →
++// 导入」这条路根本走不通——用户会看到导入后账号为空或直接报错。两种格式都要认。
++type importAccount struct {
++	cockpitAccount
++	// nested 标记来源是嵌套形：此时 ExpiresAt 已经是秒，不能再除以 1000。
++	nested bool
++}
++
++func (a *importAccount) UnmarshalJSON(data []byte) error {
++	var nested struct {
++		Auth struct {
++			AccessToken  string `json:"accessToken"`
++			RefreshToken string `json:"refreshToken"`
++			ExpiresAt    int64  `json:"expiresAt"`
++			Domain       string `json:"domain"`
++		} `json:"auth"`
++		Account struct {
++			UID      string `json:"uid"`
++			Nickname string `json:"nickname"`
++		} `json:"account"`
++	}
++	if err := json.Unmarshal(data, &nested); err == nil && strings.TrimSpace(nested.Auth.AccessToken) != "" {
++		a.cockpitAccount = cockpitAccount{
++			UID:          nested.Account.UID,
++			Nickname:     nested.Account.Nickname,
++			AccessToken:  nested.Auth.AccessToken,
++			RefreshToken: nested.Auth.RefreshToken,
++			ExpiresAt:    nested.Auth.ExpiresAt,
++			Domain:       nested.Auth.Domain,
++		}
++		a.nested = true
++		return nil
++	}
++	// 退回 cockpit 扁平形。
++	type plain cockpitAccount
++	var p plain
++	if err := json.Unmarshal(data, &p); err != nil {
++		return err
++	}
++	a.cockpitAccount = cockpitAccount(p)
++	return nil
++}
++
+ // importCockpit 接收 cockpit tools 导出的 JSON 文件，批量导入账号到池中。
+ //
+ //	POST /panel/api/import/cockpit
+@@ -59,10 +110,15 @@
+ 		return
+ 	}
+ 
+-	var accounts []cockpitAccount
++	var accounts []importAccount
+ 	if err := json.Unmarshal(raw, &accounts); err != nil {
+-		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+-		return
++		// 单个对象（例如「导出一个账号」拿到的就是对象而不是数组）。
++		var one importAccount
++		if err2 := json.Unmarshal(raw, &one); err2 != nil {
++			writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
++			return
++		}
++		accounts = []importAccount{one}
+ 	}
+ 	if len(accounts) == 0 {
+ 		writeErr(w, http.StatusBadRequest, "empty accounts array")
+@@ -76,7 +132,9 @@
+ 		uid := strings.TrimSpace(acc.UID)
+ 		at := strings.TrimSpace(acc.AccessToken)
+ 		rt := strings.TrimSpace(acc.RefreshToken)
+-		if uid == "" || at == "" || rt == "" {
++		// refreshToken 不再是必需项：用户从旧版导出的凭证可能没有它（或已失效），
++		// 只要 accessToken 还在就允许导入——过期后再走重新登录即可，总好过整份导入失败。
++		if uid == "" || at == "" {
+ 			skipped++
+ 			errs = append(errs, fmt.Sprintf("missing required fields (id=%s)", acc.ID))
+ 			continue
+@@ -90,8 +148,11 @@
+ 		// 按 domain 推断 realm：workbuddy.ai 家族 → global，否则 cn。
+ 		realm := auth.ResolveRealm("", acc.Domain)
+ 
+-		// cockpit tools 的 expires_at 为毫秒时间戳，转为秒。
+-		expiresAt := acc.ExpiresAt / 1000
++		// cockpit tools 的 expires_at 是毫秒；网关导出/ auths 的 expiresAt 已经是秒。
++		expiresAt := acc.ExpiresAt
++		if !acc.nested {
++			expiresAt /= 1000
++		}
+ 		if expiresAt <= 0 {
+ 			expiresAt = time.Now().Add(365 * 24 * time.Hour).Unix()
+ 		}
+@@ -131,6 +192,12 @@
+ 		p.cfg.Pool.Revive(uid)
+ 
+ 		// 顺带签到/激活（幂等；失败仅记日志，不阻断导入）。
++		// 导入是「把凭证落盘」这个主目标；后续签到/激活/资源查询都是附带的尽力而为，
++		// 任何一项失败（含 Upstream 未装配时）都不能让整次导入崩掉或回滚。
++		if p.cfg.Upstream == nil {
++			imported++
++			continue
++		}
+ 		if realm == "global" {
+ 			if activated, err := p.cfg.Upstream.GlobalCompleteRegistration(a); err != nil {
+ 				log.Printf("panel: import global 注册激活 uid=%s: %v", uid, err)
+--- /dev/null
++++ b/internal/panel/import_format_test.go
+@@ -0,0 +1,107 @@
++package panel
++
++import (
++	"bytes"
++	"encoding/json"
++	"mime/multipart"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
++)
++
++// 「导出 → 卸载重装 → 导入」必须闭环：导出的嵌套形要能被导入端点吃回去。
++// 此前导出是 {auth,account} 嵌套形、导入只认 cockpit 的扁平形，两边格式不通，
++// 用户导入后账号为空（表现为「导入功能也坏了」）。
++func TestImportAcceptsExportedNestedFormat(t *testing.T) {
++	dir := t.TempDir()
++	authDir := filepath.Join(dir, "auths")
++	if err := os.MkdirAll(authDir, 0o755); err != nil {
++		t.Fatal(err)
++	}
++	pl := pool.New("")
++	p := New(Config{Version: "test", APIKey: "test-key", Pool: pl, AuthDir: authDir})
++
++	// 这正是 exportDoc 产出的形状（与 auths/*.json 同构）。
++	exported := `[{"auth":{"accessToken":"at-exported","refreshToken":"rt-exported",` +
++		`"expiresAt":1900000000,"domain":"www.workbuddy.cn","realm":"cn"},` +
++		`"account":{"uid":"u-export-1","nickname":"导出账号"}}]`
++
++	body := &bytes.Buffer{}
++	mw := multipart.NewWriter(body)
++	fw, err := mw.CreateFormFile("file", "workbuddy-accounts.json")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := fw.Write([]byte(exported)); err != nil {
++		t.Fatal(err)
++	}
++	mw.Close()
++
++	req := httptest.NewRequest(http.MethodPost, "/panel/api/import/cockpit", body)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++	req.Header.Set("Authorization", "Bearer test-key")
++	rec := httptest.NewRecorder()
++	p.ServeHTTP(rec, req)
++
++	if rec.Code != http.StatusOK {
++		t.Fatalf("导入嵌套形 code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	var res struct {
++		Total    int `json:"total"`
++		Imported int `json:"imported"`
++		Skipped  int `json:"skipped"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
++		t.Fatalf("导入响应不是 JSON：%v body=%s", err, rec.Body.String())
++	}
++	if res.Imported != 1 || res.Skipped != 0 {
++		t.Fatalf("导入结果 imported=%d skipped=%d，期望 1/0：%s", res.Imported, res.Skipped, rec.Body.String())
++	}
++
++	// 落盘到 auths/，且能被再次解析（真正可复用）。
++	saved := filepath.Join(authDir, "workbuddy-u-export-1.json")
++	raw, err := os.ReadFile(saved)
++	if err != nil {
++		t.Fatalf("导入后应写出 %s：%v", saved, err)
++	}
++	if !bytes.Contains(raw, []byte("at-exported")) {
++		t.Errorf("落盘内容缺少 accessToken：%s", raw)
++	}
++	if got := pl.AuthByUID("u-export-1"); got == nil {
++		t.Error("导入的账号没有进池")
++	}
++}
++
++// 单个对象（导出一个账号的响应体）也要能导入。
++func TestImportAcceptsSingleObject(t *testing.T) {
++	dir := t.TempDir()
++	authDir := filepath.Join(dir, "auths")
++	_ = os.MkdirAll(authDir, 0o755)
++	p := New(Config{Version: "test", APIKey: "test-key", Pool: pool.New(""), AuthDir: authDir})
++
++	single := `{"auth":{"accessToken":"at-one","refreshToken":"rt-one","expiresAt":1900000000,` +
++		`"domain":"www.workbuddy.cn"},"account":{"uid":"u-single","nickname":"单账号"}}`
++
++	body := &bytes.Buffer{}
++	mw := multipart.NewWriter(body)
++	fw, _ := mw.CreateFormFile("file", "workbuddy-u-single.json")
++	_, _ = fw.Write([]byte(single))
++	mw.Close()
++
++	req := httptest.NewRequest(http.MethodPost, "/panel/api/import/cockpit", body)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++	req.Header.Set("Authorization", "Bearer test-key")
++	rec := httptest.NewRecorder()
++	p.ServeHTTP(rec, req)
++
++	if rec.Code != http.StatusOK {
++		t.Fatalf("导入单对象 code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if _, err := os.Stat(filepath.Join(authDir, "workbuddy-u-single.json")); err != nil {
++		t.Errorf("单对象导入未落盘：%v", err)
++	}
++}
