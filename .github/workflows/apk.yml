@@ -35,6 +35,10 @@ env:
   NDK_VERSION: '27.3.13750724'
   GO_VERSION: '1.22.x'
   JAVA_VERSION: '17'
+  # 永久基线签名指纹：APK 签名一旦发布就不能变（变了老用户无法覆盖安装）。
+  # 下面的「校验 APK 签名」步骤会把实际指纹和它对比，不一致直接让构建失败——
+  # 这样任何人（包括改 workflow 的人）都不可能无意中把签名换掉。
+  EXPECTED_SIGNER_SHA256: 'a40e19649d5b7e97dce8adb1688795d6cb1326afc50dae347f13c64caa8e513f'
 
 jobs:
   build:
@@ -65,6 +69,15 @@ jobs:
             echo "::error::无法从 $GRADLE_FILE 解析 versionName；产物命名会失效，请检查该文件的写法。"
             exit 1
           fi
+          # 包名是数据兼容性的根：一旦改动，新包就是另一个 App，老数据/老签名全部作废。
+          # 这里硬校验，防止无意改动。
+          APP_ID="$(sed -n 's/^[[:space:]]*applicationId[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$GRADLE_FILE" | head -n1)"
+          EXPECTED_APP_ID="com.workbuddy2api.panel"
+          if [ "$APP_ID" != "$EXPECTED_APP_ID" ]; then
+            echo "::error::applicationId 被改成 $APP_ID（基线 $EXPECTED_APP_ID）。改包名会让所有用户的数据与签名作废，必须经确认后同步更新此处基线。"
+            exit 1
+          fi
+          echo "包名：$APP_ID（与基线一致）"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
           echo "APK 版本：$VERSION ($VERSION_CODE)"
@@ -221,6 +234,23 @@ jobs:
           fi
           echo "== apksigner: $APKSIGNER"
           "$APKSIGNER" verify --print-certs "$APK"
+          # ── 签名基线校验 ──────────────────────────────────────────────
+          # 已发布的 APK 签名一变，所有老用户都必须卸载重装（丢数据）。这里是最后一道闸：
+          # 实际签名指纹必须等于 EXPECTED_SIGNER_SHA256，否则直接失败，绝不产出带新签名的包。
+          ACTUAL="$("$APKSIGNER" verify --print-certs "$APK" \
+            | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | head -n1 | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$ACTUAL" ]; then
+            echo "::error::无法从 apksigner 输出解析签名指纹"
+            exit 1
+          fi
+          echo "实际签名指纹：$ACTUAL"
+          echo "基线签名指纹：$EXPECTED_SIGNER_SHA256"
+          if [ "$ACTUAL" != "$EXPECTED_SIGNER_SHA256" ]; then
+            echo "::error::APK 签名与基线不一致！老用户将无法覆盖安装（必须卸载重装并丢数据）。"
+            echo "::error::如果这是有意更换签名，必须同时更新 EXPECTED_SIGNER_SHA256 并在 release notes 里说明需要卸载重装。"
+            exit 1
+          fi
+          echo "✅ 签名与基线一致，可覆盖安装历史版本"
 
       - name: 产出 APK 与 SHA256SUMS
         run: |
