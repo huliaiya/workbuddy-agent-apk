@@ -1,0 +1,272 @@
+--- /dev/null
++++ b/internal/panel/export.go
+@@ -0,0 +1,154 @@
++package panel
++
++import (
++	"encoding/json"
++	"net/http"
++	"os"
++	"strings"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
++)
++
++// 账号凭证导出：Android 面板的「导出凭证」入口请求
++//   GET /panel/api/accounts/{uid}/export   单账号
++//   GET /panel/api/accounts/export         全量（JSON 数组）
++//
++// 上游此前的路由表里只有 import/cockpit，没有 export，于是手机端点导出直接 404
++// （「当前服务器不支持凭证导出」）。这里补上，响应契约与 Android 侧
++// RemoteWbRepository.toExport 对齐：
++//   - Content-Disposition: attachment; filename="workbuddy-<uid>.json"
++//   - X-Exported-Count / X-Skipped-Count
++//   - body 为与 auths/*.json 同构的 JSON（可直接放回 auths/ 目录复用）
++//
++// 导出内容是**明文凭证**，只在持有面板 API Key 的请求上返回（withAuth 已保证），
++// 且不写任何日志（避免 token 落到 gateway.log / 请求归档里）。
++
++// accountExport 导出单个账号（uid 来自路径）。
++func (p *Panel) accountExport(w http.ResponseWriter, r *http.Request) {
++	uid := strings.TrimSpace(r.PathValue("uid"))
++	if uid == "" {
++		writeErr(w, http.StatusBadRequest, "缺少账号 uid")
++		return
++	}
++	a := p.cfg.Pool.AuthByUID(uid)
++	if a == nil {
++		writeErr(w, http.StatusNotFound, "账号不存在："+uid)
++		return
++	}
++	doc, err := exportDoc(a)
++	if err != nil {
++		writeErr(w, http.StatusInternalServerError, "读取凭证失败："+err.Error())
++		return
++	}
++	writeExport(w, "workbuddy-"+safeName(uid)+".json", doc, 1, 0)
++}
++
++// accountsExportAll 导出全部账号为单个 JSON 数组；无凭证的账号计入 skipped。
++func (p *Panel) accountsExportAll(w http.ResponseWriter, r *http.Request) {
++	states := p.cfg.Pool.List()
++	out := make([]map[string]any, 0, len(states))
++	skipped := 0
++	for _, st := range states {
++		a := p.cfg.Pool.AuthByUID(st.UID)
++		if a == nil || strings.TrimSpace(a.AccessTokenValue()) == "" {
++			skipped++
++			continue
++		}
++		doc, err := exportDoc(a)
++		if err != nil {
++			skipped++
++			continue
++		}
++		out = append(out, doc)
++	}
++	if len(out) == 0 {
++		writeErr(w, http.StatusBadRequest, "没有可导出的凭证（全部账号凭证为空或不可读）")
++		return
++	}
++	writeExport(w, "workbuddy-accounts.json", out, len(out), skipped)
++}
++
++// exportDoc 取账号的凭证文档。
++//
++// 优先**原样读回 auths 下的源文件**：这样导出与磁盘完全同构（含 device_token 等
++// 未来新增字段），用户拿到后直接丢回 auths/ 就能用。文件不可读时再用内存字段
++// 兜底构造（与 auth.SaveAtomic 的嵌套形一致），保证仍然可用。
++func exportDoc(a *auth.Auth) (map[string]any, error) {
++	if fp := strings.TrimSpace(a.FilePath); fp != "" {
++		if raw, err := os.ReadFile(fp); err == nil {
++			var doc map[string]any
++			if json.Unmarshal(raw, &doc) == nil && len(doc) > 0 {
++				return doc, nil
++			}
++		}
++	}
++	doc := map[string]any{
++		"auth": map[string]any{
++			"accessToken":  a.AccessTokenValue(),
++			"refreshToken": a.RefreshTokenValue(),
++			"expiresAt":    a.ExpiresAt,
++			"domain":       a.DomainValue(),
++			"realm":        a.Realm(),
++		},
++		"account": map[string]any{
++			"uid":          a.UID,
++			"enterpriseId": a.EnterpriseID,
++			"nickname":     a.Nickname,
++		},
++	}
++	if a.DeviceToken != "" {
++		doc["device_token"] = a.DeviceToken
++	}
++	return doc, nil
++}
++
++// writeExport 输出导出响应（含 Android 侧读取的两个计数头）。
++func writeExport(w http.ResponseWriter, filename string, body any, exported, skipped int) {
++	raw, err := json.Marshal(body)
++	if err != nil {
++		writeErr(w, http.StatusInternalServerError, "序列化凭证失败："+err.Error())
++		return
++	}
++	w.Header().Set("Content-Type", "application/json; charset=utf-8")
++	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
++	w.Header().Set("X-Exported-Count", itoa(exported))
++	w.Header().Set("X-Skipped-Count", itoa(skipped))
++	w.Header().Set("Cache-Control", "no-store")
++	w.WriteHeader(http.StatusOK)
++	_, _ = w.Write(raw)
++}
++
++// safeName 把 uid 里可能出现的路径分隔符等替换掉，避免拼出诡异文件名。
++func safeName(s string) string {
++	return strings.Map(func(r rune) rune {
++		switch {
++		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
++			return r
++		default:
++			return '_'
++		}
++	}, s)
++}
++
++// itoa 小工具：避免为两个计数头引入 strconv 的调用点噪音。
++func itoa(n int) string {
++	if n == 0 {
++		return "0"
++	}
++	neg := n < 0
++	if neg {
++		n = -n
++	}
++	var buf [20]byte
++	i := len(buf)
++	for n > 0 {
++		i--
++		buf[i] = byte('0' + n%10)
++		n /= 10
++	}
++	if neg {
++		i--
++		buf[i] = '-'
++	}
++	return string(buf[i:])
++}
+--- /dev/null
++++ b/internal/panel/export_test.go
+@@ -0,0 +1,99 @@
++package panel
++
++import (
++	"encoding/json"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
++	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
++)
++
++// 凭证导出端点：Android 面板的「导出凭证」此前直接 404（上游没实现），
++// 这里守护两个契约：
++//  1. 单账号/全量导出都能返回 200 + 可解析 JSON
++//  2. 响应头 X-Exported-Count / X-Skipped-Count / Content-Disposition 与
++//     Android 侧 RemoteWbRepository.toExport 的解析口径一致
++func TestAccountsExportEndpoints(t *testing.T) {
++	dir := t.TempDir()
++	// 造两个账号：一个凭证完整，一个 accessToken 为空（应计入 skipped）。
++	good := filepath.Join(dir, "workbuddy-u1.json")
++	doc := `{"auth":{"accessToken":"at-1","refreshToken":"rt-1","expiresAt":1900000000,` +
++		`"domain":"www.workbuddy.cn","realm":"cn"},"account":{"uid":"u1","nickname":"账号一"}}`
++	if err := os.WriteFile(good, []byte(doc), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	a1 := &auth.Auth{UID: "u1", Nickname: "账号一", Domain: "www.workbuddy.cn",
++		AccessToken: "at-1", RefreshToken: "rt-1", FilePath: good}
++	a2 := &auth.Auth{UID: "u2", Nickname: "空凭证号", Domain: "www.workbuddy.cn"}
++
++	pl := pool.New("")
++	pl.Add(a1)
++	pl.Add(a2)
++	p := New(Config{Version: "test", APIKey: "test-key", Pool: pl, AuthDir: dir})
++
++	do := func(path string) *httptest.ResponseRecorder {
++		req := httptest.NewRequest(http.MethodGet, path, nil)
++		req.Header.Set("Authorization", "Bearer test-key")
++		rec := httptest.NewRecorder()
++		p.ServeHTTP(rec, req)
++		return rec
++	}
++
++	// ── 单账号导出 ──
++	rec := do("/panel/api/accounts/u1/export")
++	if rec.Code != http.StatusOK {
++		t.Fatalf("单账号导出 code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "workbuddy-u1.json") {
++		t.Errorf("Content-Disposition=%q，期望含 workbuddy-u1.json", cd)
++	}
++	if got := rec.Header().Get("X-Exported-Count"); got != "1" {
++		t.Errorf("X-Exported-Count=%q want 1", got)
++	}
++	var one map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &one); err != nil {
++		t.Fatalf("单账号导出不是 JSON 对象：%v", err)
++	}
++	// 必须与 auths 源文件同构：auth.accessToken 可读，且能直接放回 auths/
++	authPart, _ := one["auth"].(map[string]any)
++	if authPart == nil || authPart["accessToken"] != "at-1" {
++		t.Errorf("导出内容缺少 auth.accessToken：%+v", one)
++	}
++
++	// ── 全量导出：数组 + skipped 计数 ──
++	rec = do("/panel/api/accounts/export")
++	if rec.Code != http.StatusOK {
++		t.Fatalf("全量导出 code=%d body=%s", rec.Code, rec.Body.String())
++	}
++	if got := rec.Header().Get("X-Exported-Count"); got != "1" {
++		t.Errorf("全量 X-Exported-Count=%q want 1", got)
++	}
++	if got := rec.Header().Get("X-Skipped-Count"); got != "1" {
++		t.Errorf("全量 X-Skipped-Count=%q want 1（空凭证账号应计入）", got)
++	}
++	var all []map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &all); err != nil {
++		t.Fatalf("全量导出不是 JSON 数组：%v", err)
++	}
++	if len(all) != 1 {
++		t.Errorf("全量导出条数=%d want 1", len(all))
++	}
++
++	// ── 不存在的账号：404 而不是 500 ──
++	if rec = do("/panel/api/accounts/nope/export"); rec.Code != http.StatusNotFound {
++		t.Errorf("未知账号 code=%d want 404", rec.Code)
++	}
++
++	// ── 未带 Key：401（导出是明文凭证，必须鉴权）──
++	req := httptest.NewRequest(http.MethodGet, "/panel/api/accounts/export", nil)
++	rec = httptest.NewRecorder()
++	p.ServeHTTP(rec, req)
++	if rec.Code != http.StatusUnauthorized {
++		t.Errorf("无 Key 导出 code=%d want 401", rec.Code)
++	}
++}
+--- a/internal/panel/panel.go
++++ b/internal/panel/panel.go
+@@ -165,6 +165,10 @@
+ 	p.mux.HandleFunc("GET /panel/api/login/poll", p.withAuth(p.loginPoll))
+ 	p.mux.HandleFunc("GET /panel/api/login/regions", p.withAuth(p.loginRegions))
+ 	p.mux.HandleFunc("POST /panel/api/import/cockpit", p.withAuth(p.importCockpit))
++	// 凭证导出：Android 面板的「导出凭证」入口，此前上游没有这两个路由，
++	// 手机端点导出直接 404（「当前服务器不支持凭证导出」）。契约见 export.go。
++	p.mux.HandleFunc("GET /panel/api/accounts/export", p.withAuth(p.accountsExportAll))
++	p.mux.HandleFunc("GET /panel/api/accounts/{uid}/export", p.withAuth(p.accountExport))
+ 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/revive", p.withAuth(p.accountRevive))
+ 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.withAuth(p.accountDisable))
+ 	p.mux.HandleFunc("POST /panel/api/accounts/{uid}/pause", p.withAuth(p.accountPause))
