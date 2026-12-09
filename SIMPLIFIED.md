@@ -33,3 +33,19 @@
 - 不再需要 Node / Go / NDK / Termux 等任何外部运行环境
 - 不再打包 `android/dsh/assets`（插件源码）
 - APK 只含 Compose 界面 + 内置 Go 网关可执行文件（jniLibs）
+
+## 内置 Redis（v3.14.1 起）
+
+不再需要外部 Upstash。网关默认使用**内置持久化存储**：
+
+| 项 | 说明 |
+|---|---|
+| 实现 | `internal/redisstore/local.go`（进程内，无外部依赖） |
+| 落盘 | `<state 同目录>/embedded-store.json`（tmp+rename 原子替换，0600） |
+| 保存内容 | 粘性会话绑定（key→uid，带 TTL）+ 池状态快照 |
+| 写入时机 | 异步合并（1s 窗口），关机时同步 flush |
+| 界面显示 | 总览 → 服务信息 → Redis：「内置（本地持久化）」 |
+
+外部 Upstash 变成**可选**：只有在多实例共享同一份状态时才需要填（配置页 → Redis）。
+
+降级顺序：未配置 → 内置；配置了但连不上 → 纯内存（noop），网关照常工作。

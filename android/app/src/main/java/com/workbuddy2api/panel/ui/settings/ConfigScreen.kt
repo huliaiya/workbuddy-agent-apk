@@ -328,9 +328,9 @@ private fun ConfigForm(
         patch = patch.putPath("cooldown.soft_rate", textPrimitive(softRate, "软限流冷却"))
         patch = patch.putPath("cooldown.soft_rate_max", textPrimitive(softRateMax, "软限流冷却上限"))
 
-        // Redis：upstash.* 属于装配期依赖，网关只会在启动时读取，改完必须重启才生效，
-        // 所以 save() 在本地网关模式下会自动重启（见下方 restart 分支），否则会出现
-        // 「保存显示成功、服务信息里 Redis 仍是未启用」。
+        // Redis：upstash.* 属于装配期依赖，网关只在启动时读取，改完必须重启才生效，
+        // 所以 save() 在本地网关模式下会自动重启（见下方 restart 分支）。
+        // 留空 → 内置本地存储（默认）；填了 → 外部 Upstash（多实例共享场景）。
         patch = patch.putPath("upstash.url", JsonPrimitive(upstashUrl.trim()))
         patch = patch.putPath("upstash.token", JsonPrimitive(upstashToken.trim()))
 
@@ -627,7 +627,7 @@ private fun ConfigForm(
         // ── Redis（Upstash）──────────────────────────────────────
         SectionHeader(
             title = "Redis（Upstash）",
-            subtitle = "多实例共享状态 / 会话粘滞；留空即纯内存单机模式",
+            subtitle = "默认内置（本地持久化）；只有多实例共享才需要填外部",
         )
         WbCard {
             WbTextField(
@@ -649,9 +649,9 @@ private fun ConfigForm(
             Spacer(Modifier.height(6.dp))
             Text(
                 text = if (upstashUrl.isBlank()) {
-                    "当前：未启用（单机内存模式）。填了地址并保存后会自动重启本地网关，立即生效。"
+                    "当前：内置存储（本地持久化，无需外部服务）。粘性会话与状态快照存在 App 私有目录，重启自动恢复。"
                 } else {
-                    "当前：已填地址，保存后将自动重启本地网关以启用 Redis。"
+                    "当前：使用外部 Upstash。保存后会自动重启本地网关切换过去（多实例共享状态时用）。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.ink3,

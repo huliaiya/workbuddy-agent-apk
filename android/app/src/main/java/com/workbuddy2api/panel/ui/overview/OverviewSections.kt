@@ -277,7 +277,16 @@ internal fun ServerInfoCard(o: Overview) {
         }
         Spacer(Modifier.height(8.dp))
         InfoLine("运行时长", uptimeText(o.uptimeSec))
-        InfoLine("Redis", if (o.redisMode == "upstash") "Upstash（共享状态）" else "未启用（单机）")
+        InfoLine(
+            "Redis",
+            when (o.redisMode) {
+                "upstash" -> "Upstash（外部共享状态）"
+                // 默认就是内置：落在 App 私有目录的 embedded-store.json，重启后仍能恢复
+                // 粘性会话与熔断快照，不需要用户配任何外部服务。
+                "local" -> "内置（本地持久化）"
+                else -> "已降级（外部不可达，纯内存）"
+            },
+        )
         InfoLine("粘性会话", "${o.stickySessions} 个")
         InfoLine("鉴权", if (o.authRequired) "已启用 API Key" else "未启用（开放访问）")
     }

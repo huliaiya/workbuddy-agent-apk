@@ -1,0 +1,549 @@
+--- /dev/null
++++ b/internal/redisstore/local.go
+@@ -0,0 +1,275 @@
++package redisstore
++
++import (
++	"encoding/base64"
++	"encoding/json"
++	"log"
++	"os"
++	"path/filepath"
++	"sync"
++	"time"
++)
++
++// Local 是**内置**持久化 Store：不需要任何外部服务（无 Upstash、无独立 Redis 进程），
++// 把粘性会话绑定与池状态快照落在 App 私有目录的一个 JSON 文件里。
++//
++// 语义与 Upstash 实现保持一致，上层无需区分：
++//   - SetBind / DelBind / SaveState 是异步的（调用方不等待落盘），内存态立即生效；
++//   - LoadBinds / LoadState 同步，供启动时一次性恢复；
++//   - 落盘用 tmp+rename 原子替换，进程被杀不会留下半截文件；
++//   - TTL 到期即失效（读取时过滤 + 写盘前清理）。
++//
++// 为什么需要它：手机是单实例部署，既没有「多实例共享同一份状态」的需求，也不该
++// 强迫用户去注册外部 Redis 才能在重启后拿回会话粘性与熔断快照。内置实现让
++// Upstash 从「必须配」变成「想多实例时可选」。
++type Local struct {
++	path string
++
++	mu     sync.Mutex
++	binds  map[string]localBind
++	state  []byte
++	dirty  bool
++	closed bool
++	// loaded 表示已从磁盘读过一次；避免在文件尚不存在时覆盖出空文件。
++	loaded bool
++
++	wake chan struct{}
++	done chan struct{}
++	wg   sync.WaitGroup
++}
++
++// localBind 单条粘性绑定。Exp 为 Unix 秒，0 表示不过期。
++type localBind struct {
++	UID string `json:"uid"`
++	Exp int64  `json:"exp,omitempty"`
++}
++
++// localFile 磁盘格式。state 用 base64：池状态是任意 JSON 字节，
++// 直接内嵌会与整体 JSON 结构互相干扰（且可能包含非法 UTF-8）。
++type localFile struct {
++	Version int                  `json:"version"`
++	State   string               `json:"state,omitempty"`
++	Binds   map[string]localBind `json:"binds,omitempty"`
++}
++
++// flushInterval 异步落盘的合并窗口：高频 SetBind 不至于每次都写文件，
++// 同时保证崩溃时最多丢这么一小段窗口的镜像（与 Upstash 的 fire-and-forget 同语义）。
++const flushInterval = 1 * time.Second
++
++// NewLocal 打开（或创建）内置 Store。path 为空时退化为纯内存（不落盘）。
++func NewLocal(path string) *Local {
++	l := &Local{
++		path:  path,
++		binds: map[string]localBind{},
++		wake:  make(chan struct{}, 1),
++		done:  make(chan struct{}),
++	}
++	l.loadFromDisk()
++	l.wg.Add(1)
++	go l.flusher()
++	log.Printf("[redisstore] 使用内置持久化存储: %s", path)
++	return l
++}
++
++// loadFromDisk 启动时一次性读入；文件缺失/损坏都当作空状态（不打错误级日志，
++// 首次运行本来就没有文件）。
++func (l *Local) loadFromDisk() {
++	if l.path == "" {
++		l.loaded = true
++		return
++	}
++	raw, err := os.ReadFile(l.path)
++	if err != nil {
++		l.loaded = true
++		return
++	}
++	var f localFile
++	if err := json.Unmarshal(raw, &f); err != nil {
++		log.Printf("[redisstore] 内置存储文件损坏，按空状态启动: %v", err)
++		l.loaded = true
++		return
++	}
++	now := time.Now().Unix()
++	for k, b := range f.Binds {
++		if b.Exp > 0 && b.Exp <= now {
++			continue // 过期即丢弃
++		}
++		l.binds[k] = b
++	}
++	if f.State != "" {
++		if data, err := base64.StdEncoding.DecodeString(f.State); err == nil {
++			l.state = data
++		}
++	}
++	l.loaded = true
++}
++
++// SetBind 记录 key→uid 绑定（ttl<=0 用默认 TTL，与 Upstash 一致）。
++func (l *Local) SetBind(key, uid string, ttl time.Duration) {
++	if ttl <= 0 {
++		ttl = keyTTL
++	}
++	exp := time.Now().Add(ttl).Unix()
++	l.mu.Lock()
++	if l.closed {
++		l.mu.Unlock()
++		return
++	}
++	l.binds[key] = localBind{UID: uid, Exp: exp}
++	l.dirty = true
++	l.mu.Unlock()
++	l.kick()
++}
++
++// DelBind 删除绑定。
++func (l *Local) DelBind(key string) {
++	l.mu.Lock()
++	if l.closed {
++		l.mu.Unlock()
++		return
++	}
++	if _, ok := l.binds[key]; ok {
++		delete(l.binds, key)
++		l.dirty = true
++	}
++	l.mu.Unlock()
++	l.kick()
++}
++
++// LoadBinds 返回未过期的全部绑定（key 不带前缀，与 Upstash 口径一致）。
++func (l *Local) LoadBinds() map[string]string {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	now := time.Now().Unix()
++	out := make(map[string]string, len(l.binds))
++	for k, b := range l.binds {
++		if b.Exp > 0 && b.Exp <= now {
++			continue
++		}
++		out[k] = b.UID
++	}
++	return out
++}
++
++// SaveState 保存池状态快照（异步）。
++func (l *Local) SaveState(data []byte) {
++	cp := make([]byte, len(data))
++	copy(cp, data)
++	l.mu.Lock()
++	if l.closed {
++		l.mu.Unlock()
++		return
++	}
++	l.state = cp
++	l.dirty = true
++	l.mu.Unlock()
++	l.kick()
++}
++
++// LoadState 读取池状态快照。
++func (l *Local) LoadState() ([]byte, bool) {
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	if len(l.state) == 0 {
++		return nil, false
++	}
++	out := make([]byte, len(l.state))
++	copy(out, l.state)
++	return out, true
++}
++
++// Close 停止后台落盘并做最后一次同步写：停机语义与 Upstash 一致——已提交的
++// 最后一笔镜像必须真的写进磁盘。幂等。
++func (l *Local) Close() error {
++	l.mu.Lock()
++	if l.closed {
++		l.mu.Unlock()
++		return nil
++	}
++	l.closed = true
++	l.mu.Unlock()
++
++	close(l.done)
++	l.wg.Wait()
++	return l.flush()
++}
++
++// kick 唤醒后台落盘（非阻塞，channel 容量 1 自动合并）。
++func (l *Local) kick() {
++	select {
++	case l.wake <- struct{}{}:
++	default:
++	}
++}
++
++func (l *Local) flusher() {
++	defer l.wg.Done()
++	for {
++		select {
++		case <-l.done:
++			return
++		case <-l.wake:
++			// 合并窗口：等到下一 tick 再写，期间的新写入会被一并带走。
++			select {
++			case <-l.done:
++				return
++			case <-time.After(flushInterval):
++			}
++			_ = l.flush()
++		}
++	}
++}
++
++// flush 原子落盘（tmp + rename）。失败只记日志：存储是辅助能力，
++// 不能因为磁盘问题影响网关主流程。
++func (l *Local) flush() error {
++	if l.path == "" {
++		return nil
++	}
++	l.mu.Lock()
++	if !l.dirty {
++		l.mu.Unlock()
++		return nil
++	}
++	now := time.Now().Unix()
++	binds := make(map[string]localBind, len(l.binds))
++	for k, b := range l.binds {
++		if b.Exp > 0 && b.Exp <= now {
++			continue // 顺手清理过期项，避免文件无限增长
++		}
++		binds[k] = b
++	}
++	state := ""
++	if len(l.state) > 0 {
++		state = base64.StdEncoding.EncodeToString(l.state)
++	}
++	l.dirty = false
++	l.mu.Unlock()
++
++	raw, err := json.Marshal(localFile{Version: 1, State: state, Binds: binds})
++	if err != nil {
++		return err
++	}
++	if dir := filepath.Dir(l.path); dir != "" && dir != "." {
++		_ = os.MkdirAll(dir, 0o700)
++	}
++	tmp := l.path + ".tmp"
++	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
++		log.Printf("[redisstore] 内置存储写入失败: %v", err)
++		l.markDirty()
++		return err
++	}
++	if err := os.Rename(tmp, l.path); err != nil {
++		log.Printf("[redisstore] 内置存储 rename 失败: %v", err)
++		l.markDirty()
++		return err
++	}
++	return nil
++}
++
++// markDirty 写盘失败后把脏标记放回去，等下一轮重试。
++func (l *Local) markDirty() {
++	l.mu.Lock()
++	l.dirty = true
++	l.mu.Unlock()
++}
+--- /dev/null
++++ b/internal/redisstore/local_test.go
+@@ -0,0 +1,145 @@
++package redisstore
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// 内置 Store 的核心承诺：进程重启后，粘性绑定与池状态快照都还在，
++// 且完全不需要任何外部服务。这里用「新建→写→Close→再新建同一路径」模拟重启。
++func TestLocalPersistsAcrossRestart(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "embedded-store.json")
++
++	l := NewLocal(path)
++	l.SetBind("sess-1", "uid-1", time.Hour)
++	l.SetBind("sess-2", "uid-2", time.Hour)
++	l.SaveState([]byte(`{"version":3,"accounts":[{"uid":"uid-1"}]}`))
++	if err := l.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++
++	// 文件必须真的落盘（不是只留在内存）。
++	if _, err := os.Stat(path); err != nil {
++		t.Fatalf("Close 后应写出 %s: %v", path, err)
++	}
++
++	// 模拟重启
++	l2 := NewLocal(path)
++	defer l2.Close()
++	binds := l2.LoadBinds()
++	if len(binds) != 2 || binds["sess-1"] != "uid-1" || binds["sess-2"] != "uid-2" {
++		t.Fatalf("重启后绑定丢失：%+v", binds)
++	}
++	state, ok := l2.LoadState()
++	if !ok {
++		t.Fatal("重启后池状态快照丢失")
++	}
++	if string(state) != `{"version":3,"accounts":[{"uid":"uid-1"}]}` {
++		t.Fatalf("状态快照内容不符：%s", state)
++	}
++}
++
++// TTL 到期即失效：过期的绑定不应出现在 LoadBinds，也不应被写回文件。
++func TestLocalRespectsTTL(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "embedded-store.json")
++
++	l := NewLocal(path)
++	l.SetBind("fresh", "uid-fresh", time.Hour)
++	l.SetBind("stale", "uid-stale", 30*time.Millisecond) // 很快过期
++	// 与 Upstash 语义一致：ttl<=0 表示「用默认 TTL」，不是立即过期。
++	l.SetBind("default-ttl", "uid-d", 0)
++	defer l.Close()
++	time.Sleep(60 * time.Millisecond)
++
++	binds := l.LoadBinds()
++	if _, ok := binds["stale"]; ok {
++		t.Fatalf("过期绑定不应返回：%+v", binds)
++	}
++	if binds["fresh"] != "uid-fresh" {
++		t.Fatalf("未过期绑定丢失：%+v", binds)
++	}
++	// ttl<=0 应回落到默认 TTL（7 天），因此仍然有效。
++	if binds["default-ttl"] != "uid-d" {
++		t.Fatalf("ttl<=0 应使用默认 TTL：%+v", binds)
++	}
++}
++
++// 重启后过期的绑定不应复活（文件里残留的过期项要在读取时丢弃）。
++func TestLocalDropsExpiredOnReload(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "embedded-store.json")
++
++	l := NewLocal(path)
++	l.SetBind("stale", "uid-stale", 50*time.Millisecond)
++	_ = l.Close()
++
++	time.Sleep(120 * time.Millisecond)
++
++	l2 := NewLocal(path)
++	defer l2.Close()
++	if binds := l2.LoadBinds(); len(binds) != 0 {
++		t.Fatalf("重启后过期绑定不应复活：%+v", binds)
++	}
++}
++
++// DelBind 生效，且重启后不会回来。
++func TestLocalDelBind(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, "embedded-store.json")
++
++	l := NewLocal(path)
++	l.SetBind("k", "u", time.Hour)
++	l.DelBind("k")
++	_ = l.Close()
++
++	l2 := NewLocal(path)
++	defer l2.Close()
++	if binds := l2.LoadBinds(); len(binds) != 0 {
++		t.Fatalf("删除后的绑定不应持久化：%+v", binds)
++	}
++}
++
++// 文件缺失/损坏都要能干净启动（首次运行、或用户手改坏了）。
++func TestLocalToleratesMissingOrCorruptFile(t *testing.T) {
++	dir := t.TempDir()
++
++	empty := NewLocal(filepath.Join(dir, "missing.json"))
++	if binds := empty.LoadBinds(); len(binds) != 0 {
++		t.Fatalf("缺失文件应返回空：%+v", binds)
++	}
++	_ = empty.Close()
++
++	bad := filepath.Join(dir, "bad.json")
++	if err := os.WriteFile(bad, []byte("{not json"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	l := NewLocal(bad)
++	defer l.Close()
++	if binds := l.LoadBinds(); len(binds) != 0 {
++		t.Fatalf("损坏文件应按空状态启动：%+v", binds)
++	}
++	// 仍然可写：损坏文件被下一次 flush 覆盖成合法 JSON。
++	l.SaveState([]byte(`{"ok":true}`))
++	_ = l.Close()
++	if st, ok := NewLocal(bad).LoadState(); !ok || string(st) != `{"ok":true}` {
++		t.Fatalf("损坏文件未被修复：ok=%v state=%s", ok, st)
++	}
++}
++
++// Close 幂等（defer 里重复关闭不应 panic）。
++func TestLocalCloseIdempotent(t *testing.T) {
++	l := NewLocal(filepath.Join(t.TempDir(), "s.json"))
++	if err := l.Close(); err != nil {
++		t.Fatalf("first close: %v", err)
++	}
++	if err := l.Close(); err != nil {
++		t.Fatalf("second close: %v", err)
++	}
++	// 关闭后的写入不应 panic（照 fire-and-forget 语义直接丢弃）。
++	l.SetBind("x", "y", time.Hour)
++	l.SaveState([]byte("z"))
++}
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -40,6 +40,25 @@
+ 
+ // stateSibling 返回与 state 文件同目录的指定文件名路径（相对路径场景回落当前目录）。
+ // usage.json（用量记录）与 output_probes.json（模型上限探测）共用本规则。
++// openStore 选择持久化实现并返回观测口径（local / upstash / noop）。
++//
++// 默认走**内置**：单机手机部署不该为了「重启后还能恢复粘性会话与熔断快照」
++// 去注册外部 Redis。只有用户显式填了 upstash.url 才连外部服务——那时是
++// 「多实例共享同一份状态」的可选场景；连不上会降级为 noop（纯内存）。
++func openStore(cfg Config) (redisstore.Store, string) {
++	if cfg.Upstash.URL == "" {
++		return redisstore.NewLocal(stateSibling(cfg.StateFile, "embedded-store.json")), "local"
++	}
++	st := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
++	switch st.(type) {
++	case *redisstore.Upstash:
++		return st, "upstash"
++	default:
++		// 配了外部但连接失败：New 内部已降级 Noop 并打过警告。
++		return st, "noop"
++	}
++}
++
+ func stateSibling(stateFile, name string) string {
+ 	dir := filepath.Dir(stateFile)
+ 	if dir == "" || dir == "." {
+@@ -79,8 +98,10 @@
+ 	}
+ 	log.Printf("loaded %d account(s) from %s", len(auths), cfg.AuthDir)
+ 
+-	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
+-	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
++	// redisstore：默认走**内置**持久化存储（落一个 JSON 文件，无需任何外部服务）。
++	// 只有显式配置了 upstash.url 才改用外部 Redis——那是「多实例共享状态」的可选能力，
++	// 单机手机部署没必要为它注册账号或承担网络依赖。
++	store, redisMode := openStore(*cfg)
+ 
+ 	p := pool.New(cfg.StateFile)
+ 	// 停机序：先 pool.Close()（最后一次 Flush → SaveState 已提交到 store），
+@@ -109,10 +130,7 @@
+ 
+ 	// 会话粘性路由（可配关闭）。
+ 	var sessRouter *session.Router
+-	redisMode := "noop"
+-	if _, ok := store.(redisstore.Noop); !ok {
+-		redisMode = "upstash"
+-	}
++
+ 	if cfg.SessionSticky.Enabled {
+ 		sessRouter = session.New(session.Config{
+ 			TTL:        cfg.SessionTTL,
+--- /dev/null
++++ b/cmd/server/store_mode_test.go
+@@ -0,0 +1,53 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
++)
++
++// 默认部署（未配置 upstash.url）必须拿到**内置**持久化存储，而不是 Noop。
++// 这是「不用依赖外部 Redis」这条要求的守门测试：一旦有人把它改回 Noop，
++// 内置存储不再参与，重启后粘性会话/熔断快照就丢了。
++func TestOpenStoreDefaultsToBuiltIn(t *testing.T) {
++	dir := t.TempDir()
++	stateFile := filepath.Join(dir, "state.json")
++
++	st, mode := openStore(Config{StateFile: stateFile})
++	defer st.Close()
++
++	if mode != "local" {
++		t.Fatalf("默认模式应为 local，实际 %q", mode)
++	}
++	if _, ok := st.(*redisstore.Local); !ok {
++		t.Fatalf("默认应返回 *redisstore.Local，实际 %T", st)
++	}
++
++	// 内置存储必须落在 state 文件同目录（随 state_file 一起搬移）。
++	path := filepath.Join(dir, "embedded-store.json")
++	st.SaveState([]byte(`{"k":1}`))
++	if err := st.Close(); err != nil {
++		t.Fatalf("close: %v", err)
++	}
++	if _, err := os.Stat(path); err != nil {
++		t.Fatalf("内置存储应写到 %s: %v", path, err)
++	}
++}
++
++// 显式配置了外部 Redis 但连不上 → 降级 noop（保证网关照常起来，不因外部依赖失败）。
++func TestOpenStoreFallsBackToNoopWhenUpstashUnreachable(t *testing.T) {
++	st, mode := openStore(Config{
++		StateFile: filepath.Join(t.TempDir(), "state.json"),
++		// 指向一个必然连不上的地址（保留域，非本地回环）。
++		Upstash: struct {
++			URL   string `json:"url"`
++			Token string `json:"token"`
++		}{URL: "rediss://default:tok@upstash.invalid:6379"},
++	})
++	defer st.Close()
++	if mode != "noop" {
++		t.Fatalf("外部不可达时应降级 noop，实际 %q", mode)
++	}
++}
+--- a/internal/panel/app.js
++++ b/internal/panel/app.js
+@@ -517,7 +517,10 @@
+     $('sSticky').textContent = d.sticky_sessions;
+     $('navSub').textContent = 'v' + d.version;
+     $('navVer').textContent = 'v' + d.version;
+-    $('navRedis').textContent = d.redis_mode === 'upstash' ? 'Redis 镜像' : '本地内存';
++    // local = 内置本地持久化（默认）；upstash = 外部共享；noop = 外部不可达降级
++    $('navRedis').textContent = d.redis_mode === 'upstash'
++        ? 'Redis 镜像'
++        : (d.redis_mode === 'local' ? '内置存储' : '本地内存');
+     $('navState').textContent = d.healthy > 0 ? '服务正常' : (d.total ? '无可用账号' : '待添加账号');
+     const p = $('navPulse');
+     p.className = 'pulse' + (d.healthy > 0 ? '' : (d.total ? ' warn' : ' bad'));
