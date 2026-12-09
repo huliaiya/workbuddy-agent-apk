@@ -272,7 +272,7 @@ if [[ -d "$PATCH_DIR" ]]; then
         # 必须和 APK 一起被验证，否则「编译通过但行为没修」会一路发到用户手上。
         if [[ "${GATEWAY_RUN_TESTS:-1}" == "1" ]]; then
             log "==> 运行网关单测（验证补丁行为）"
-            ( cd "$SRC_DIR" && go test ./internal/panel/ -count=1 ) \
+            ( cd "$SRC_DIR" && go test ./internal/panel/ ./internal/redisstore/ ./cmd/server/ -count=1 ) \
                 || die 4 "网关单测失败：补丁可能未按预期生效（可用 GATEWAY_RUN_TESTS=0 跳过，仅限排障）"
         fi
     fi
