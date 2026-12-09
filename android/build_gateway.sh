@@ -266,7 +266,10 @@ if [[ -d "$PATCH_DIR" ]]; then
         done
         # 打补丁后 go build 会看到与上游不同的源码，记录已有 rev 之外再加一行，
         # 免得事后分不清「这个 APK 的网关到底有没有修」。
-        printf 'gateway_patches=%s\n' "$(basename -- "${patches[@]}" | tr '\n' ',' )" >> "$TMP_WORK/provenance.txt"
+        # basename 一次只能接一个参数：逐个转换再用逗号拼接（多参数会报
+        # "extra operand" 把日志弄脏）。
+        patch_names="$(for pf in "${patches[@]}"; do basename -- "$pf"; done | tr '\n' ',')"
+        printf 'gateway_patches=%s\n' "$patch_names" >> "$TMP_WORK/provenance.txt"
 
         # 打完补丁立刻跑网关自身的单测：补丁是随仓库版本化的代码改动，
         # 必须和 APK 一起被验证，否则「编译通过但行为没修」会一路发到用户手上。
