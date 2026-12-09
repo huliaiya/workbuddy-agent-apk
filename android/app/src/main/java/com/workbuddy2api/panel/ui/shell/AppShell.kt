@@ -50,8 +50,6 @@ import com.workbuddy2api.panel.data.AppViewModel
 import com.workbuddy2api.panel.data.Session
 import com.workbuddy2api.panel.data.WbRepository
 import com.workbuddy2api.panel.ui.accounts.AccountsScreen
-import com.workbuddy2api.panel.dsh.DshManager
-import com.workbuddy2api.panel.ui.dsh.DshScreen
 import com.workbuddy2api.panel.ui.assistant.AssistantScreen
 import com.workbuddy2api.panel.ui.components.LocalSnackbar
 import com.workbuddy2api.panel.ui.components.WbButton
@@ -65,7 +63,6 @@ import com.workbuddy2api.panel.ui.settings.UsageScreen
 import com.workbuddy2api.panel.ui.settings.VouchersScreen
 import com.workbuddy2api.panel.ui.tasks.TasksScreen
 import com.workbuddy2api.panel.ui.theme.LocalWbColors
-import com.workbuddy2api.panel.ui.vdisplay.VirtualScreenScreen
 
 private data class TabItem(val label: String, val icon: ImageVector)
 
@@ -79,7 +76,7 @@ private val tabs = listOf(
 )
 
 /** 二级页面路由（设置里的功能页）。 */
-private enum class Route { Main, Config, Usage, Packages, Probes, Vouchers, VirtualScreen }
+private enum class Route { Main, Config, Usage, Packages, Probes, Vouchers }
 
 /**
  * App 主壳：底部 6 Tab（总览 / 账号 / 助手 / 任务 / 日志 / 设置）+ 二级页面。
@@ -104,14 +101,8 @@ fun AppShell(vm: AppViewModel, session: Session, repo: WbRepository, initialTab:
     //   1) 标准布局：和以前一样，保留 DSH 顶栏、App 底部导航与系统状态栏；
     //   2) 沉浸全屏：点 DSH 顶栏的「全屏使用」后隐藏上述内容，只留「退出全屏」浮层。
     // 默认进入标准布局，不再自动全屏。
-    val engine = initialMode.ifBlank { session.assistantMode }
-    val dshActive = tab == 2 && engine == "dsh"
-    var dshImmersive by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(engine) {
-        // 切换引擎时回到标准布局；全屏只在本次 DSH 会话内由用户主动进入。
-        dshImmersive = false
-    }
-    val hideChrome = dshActive && dshImmersive
+    // 已移除 DSH 内核：没有引擎切换、没有沉浸全屏，底部导航始终可见。
+    val hideChrome = false
 
     // 键盘状态。底部 6 Tab 在键盘态让位（隐藏），内容则要看「窗口有没有被系统压缩」：
     //  - API 30+：窗口不压缩，imePadding() 消费 ime insets；
@@ -125,10 +116,6 @@ fun AppShell(vm: AppViewModel, session: Session, repo: WbRepository, initialTab:
 
     BackHandler(enabled = route != Route.Main) { route = Route.Main }
     // 全屏时先退出全屏，再让系统处理返回（避免一按返回就直接退出 App）。
-    BackHandler(enabled = hideChrome) { dshImmersive = false }
-    // DSH 是「二级页」：标准布局下侧滑/返回先回总览，别让一次误触把带内核的 App 直接 finish。
-    // 注册在本块最后 → 优先级高于上面的 route/hideChrome 两个，二者为 false 时才轮到这里。
-    BackHandler(enabled = route == Route.Main && dshActive && !hideChrome) { tab = 0 }
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
@@ -188,23 +175,15 @@ fun AppShell(vm: AppViewModel, session: Session, repo: WbRepository, initialTab:
                         )
                         1 -> AccountsScreen(repo)
                         2 -> {
-                            // 引擎切换放在「设置 → 助手引擎」；intent extra mode 仅用于调试直达。
-                            if (engine == "dsh") {
-                                val dsh = remember { DshManager.get(vm.getApplication()) }
-                                DshScreen(
-                                    manager = dsh,
-                                    gatewayApiKey = session.apiKey,
-                                    immersive = dshImmersive,
-                                    onImmersiveChange = { dshImmersive = it },
-                                )
-                            } else {
-                                AssistantBranch(
-                                    vm = vm,
-                                    onOpenAccounts = { tab = 1 },
-                                    onOpenLogs = { tab = 4 },
-                                    onOpenGatewayLogs = { showGatewayLogs = true },
-                                )
-                            }
+                            // 本包只做「账号 + 中转网关」：助手固定走原生分支（直连本机网关），
+                            // 不再有 DSH 内核引擎——省掉 Node 运行时与 payload 解压，启动更快、
+                            // 占用更小，也不需要任何外部运行环境。
+                            AssistantBranch(
+                                vm = vm,
+                                onOpenAccounts = { tab = 1 },
+                                onOpenLogs = { tab = 4 },
+                                onOpenGatewayLogs = { showGatewayLogs = true },
+                            )
                         }
                         3 -> TasksScreen(repo)
                         4 -> LogsScreen(repo)
@@ -216,11 +195,9 @@ fun AppShell(vm: AppViewModel, session: Session, repo: WbRepository, initialTab:
                             onOpenPackages = { route = Route.Packages },
                             onOpenProbes = { route = Route.Probes },
                             onOpenVouchers = { route = Route.Vouchers },
-                            onOpenVirtualScreen = { route = Route.VirtualScreen },
                             onDisconnect = { vm.disconnect() },
                             onThemeChange = { vm.setTheme(it) },
                             onRefreshChange = { vm.setRefresh(it) },
-                            onAssistantModeChange = { vm.setAssistantMode(it) },
                         )
                     }
                     Route.Config -> ConfigScreen(repo) { route = Route.Main }
@@ -228,7 +205,6 @@ fun AppShell(vm: AppViewModel, session: Session, repo: WbRepository, initialTab:
                     Route.Packages -> PackagesScreen(repo) { route = Route.Main }
                     Route.Probes -> ProbesScreen(repo) { route = Route.Main }
                     Route.Vouchers -> VouchersScreen(repo) { route = Route.Main }
-                    Route.VirtualScreen -> VirtualScreenScreen { route = Route.Main }
                 }
             }
         }

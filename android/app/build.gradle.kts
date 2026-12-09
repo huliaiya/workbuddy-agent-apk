@@ -13,8 +13,8 @@ android {
         applicationId = "com.workbuddy2api.panel"
         minSdk = 24
         targetSdk = 35
-        versionCode = 38
-        versionName = "3.13.9"
+        versionCode = 39
+        versionName = "3.14.0"
         vectorDrawables { useSupportLibrary = true }
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
@@ -52,11 +52,8 @@ android {
         jvmTarget = "17"
     }
 
-    // DSH 插件源码放在 android/dsh/assets/，构建时并入 APK assets；
-    // App 启动内核前把它们写进 dshhome/profiles/web/node_modules（见 dsh/MobilePlugin.kt）。
-    sourceSets {
-        getByName("main").assets.srcDir(file("../dsh/assets"))
-    }
+    // 本包只做「账号 + 中转网关」，不打包 DSH 插件源码（android/dsh/assets）——
+    // 那是给 Agent 内核装插件用的，与本包用途无关，去掉可减小体积、减少混淆。
 
     buildFeatures {
         compose = true

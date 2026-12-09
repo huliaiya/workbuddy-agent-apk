@@ -55,7 +55,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import com.workbuddy2api.panel.agent.MobileTools
 import com.workbuddy2api.panel.data.agent.AgentSession
 import com.workbuddy2api.panel.data.agent.AgentStore
 import com.workbuddy2api.panel.data.agent.ChatMessage
@@ -115,7 +114,6 @@ fun AssistantScreen(
     var input by rememberSaveable { mutableStateOf("") }
     var streaming by remember { mutableStateOf(false) }
     var requestJob by remember { mutableStateOf<Job?>(null) }
-    var toolMode by rememberSaveable { mutableStateOf(false) }
 
     // ── 弹层 ────────────────────────────────────────────────────────────
     var showSessions by rememberSaveable { mutableStateOf(false) }
@@ -125,7 +123,6 @@ fun AssistantScreen(
     // 从系统无障碍设置返回时重新检查授权状态（isReady 不是 Compose 可观察状态）。
     var resumeTick by remember { mutableIntStateOf(0) }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { resumeTick++ }
-    val toolReady = remember(resumeTick) { MobileTools.isReady(context) }
 
     // ── 本地操作 ────────────────────────────────────────────────────────
 
@@ -245,7 +242,9 @@ fun AssistantScreen(
         if (content.isEmpty() || agent == null || streaming) return
 
         val active = ensureSession()
-        val toolsEnabled = toolMode && MobileTools.toolsAvailable(context)
+        // 本包只做「账号 + 中转网关」：助手固定为纯对话，不再支持手机操作工具
+        // （那需要无障碍/Shizuku/虚拟屏，与中转无关）。
+        val toolsEnabled = false
         val systemPrompt = buildSystemPrompt(active.systemPrompt, toolsEnabled)
         val now = System.currentTimeMillis()
         val userMessage = ChatMessage(role = "user", content = content, ts = now)
@@ -262,40 +261,13 @@ fun AssistantScreen(
         streaming = true
 
         requestJob = scope.launch {
-            var rounds = 0
-            var history = firstHistory
+            val history = firstHistory
             try {
                 while (true) {
                     val answer = streamChat(agent, active.model, history, systemPrompt) { partial ->
                         updateLastContent(partial, pending = true)
                     }
-                    val toolJson = if (toolMode && MobileTools.toolsAvailable(context)) {
-                        extractToolCall(answer)
-                    } else {
-                        null
-                    }
-                    if (toolJson != null && rounds < MAX_TOOL_ROUNDS) {
-                        // 工具轮：保留模型的 ```json 调用，执行结果作为 tool 消息追加。
-                        updateLastContent(answer, pending = false)
-                        val result = runCatching { MobileTools.execute(context, toolJson) }
-                            .getOrElse { "工具执行失败：${it.message ?: "未知错误"}" }
-                        val withTool = messages + ChatMessage(
-                            role = "tool",
-                            content = result,
-                            ts = System.currentTimeMillis(),
-                        )
-                        messages = withTool
-                        saveMessages(active, withTool)
-                        rounds++
-                        history = withTool
-                        messages = withTool + ChatMessage(
-                            role = "assistant",
-                            content = "",
-                            ts = System.currentTimeMillis(),
-                            pending = true,
-                        )
-                        continue
-                    }
+                    // 纯对话：不再有工具调用轮次（手机操作能力已随 DSH/无障碍一起移除）。
                     updateLastContent(answer.ifBlank { "（没有返回内容）" }, pending = false)
                     saveMessages(active, messages)
                     break
@@ -483,15 +455,6 @@ fun AssistantScreen(
         AssistantSettingsSheet(
             initialPrompt = session?.systemPrompt ?: defaultPrompt,
             generalPrompt = defaultPrompt,
-            toolMode = toolMode,
-            toolReady = toolReady,
-            onToolModeChange = { enabled ->
-                toolMode = enabled
-                if (enabled && !MobileTools.toolsAvailable(context)) {
-                    scope.launch { snackbar.showSnackbar("请先开启无障碍服务，或安装并授权 Shizuku（虚拟屏），手机操作才能生效") }
-                }
-            },
-            onOpenAccessibility = { MobileTools.openSettings(context) },
             onSave = { saveSettings(it) },
             onOpenAccounts = {
                 showSettings = false

@@ -27,7 +27,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.workbuddy2api.panel.data.Session
 import com.workbuddy2api.panel.data.WbRepository
-import com.workbuddy2api.panel.ui.components.AllFilesAccessCard
 import com.workbuddy2api.panel.ui.components.ConfirmDialog
 import com.workbuddy2api.panel.ui.components.FilterChips
 import com.workbuddy2api.panel.ui.components.InfoRow
@@ -69,11 +68,9 @@ fun SettingsScreen(
     onOpenPackages: () -> Unit,
     onOpenProbes: () -> Unit,
     onOpenVouchers: () -> Unit,
-    onOpenVirtualScreen: () -> Unit,
     onDisconnect: () -> Unit,
     onThemeChange: (String) -> Unit,
     onRefreshChange: (Int) -> Unit,
-    onAssistantModeChange: (String) -> Unit,
 ) {
     val colors = LocalWbColors.current
     var confirmDisconnect by remember { mutableStateOf(false) }
@@ -169,54 +166,11 @@ fun SettingsScreen(
 
             Spacer(Modifier.height(WbDimens.gap))
 
-            // ── 文件访问 ────────────────────────────────────────────
-            SectionHeader(title = "文件访问", subtitle = "DSH 内核检索、操作手机文件所需")
-            AllFilesAccessCard()
+            // 注：本包只做「账号 + 中转网关」，DSH 内核 / Node / Go 工具链 / 虚拟屏 /
+            // 无障碍与 Shizuku 特权等 Agent 相关能力已整体移除（见 SIMPLIFIED.md）。
+            // 这里不再出现「文件访问 / 运行环境 / 扩展能力 / 虚拟屏 / DSH 工具 / 助手引擎」
+            // 等区块：它们要么依赖内核，要么是给 Agent 装运行环境用的，与本包用途无关。
 
-            Spacer(Modifier.height(WbDimens.gap))
-            // ── 运行体检 ────────────────────────────────────────────
-            SectionHeader(title = "运行环境", subtitle = "电池白名单、WebView、架构与内核位置")
-            DiagnosticsCard()
-
-            Spacer(Modifier.height(WbDimens.gap))
-            // ── 扩展能力 ────────────────────────────────────────────
-            SectionHeader(title = "扩展能力", subtitle = "AI 通知 / Shizuku 特权 / 工具链 / 社区插件")
-            ExtensionsCard()
-
-            Spacer(Modifier.height(WbDimens.gap))
-            // ── 虚拟屏 ──────────────────────────────────────────────
-            SectionHeader(title = "虚拟屏", subtitle = "Agent 在后台显示里操作 App，不影响你真机使用")
-            NavCard(
-                title = "虚拟屏控制台",
-                subtitle = "开启/关闭、实时画面、点按与文字输入、应用启动",
-                onClick = onOpenVirtualScreen,
-            )
-
-            Spacer(Modifier.height(WbDimens.gap))
-            // ── DSH 工具 ────────────────────────────────────────────
-            SectionHeader(title = "DSH 工具", subtitle = "插件开关 / 安全模式 / 备份 / 我的补丁")
-            DshToolsCard()
-
-            Spacer(Modifier.height(WbDimens.gap))
-            // ── 助手引擎 ────────────────────────────────────────────
-            SectionHeader(title = "助手引擎", subtitle = "「助手」页使用的对话内核")
-            WbCard {
-                FilterChips(
-                    labels = listOf("原生助手", "DSH 内核"),
-                    selectedIndex = if (session.assistantMode == "dsh") 1 else 0,
-                    onSelect = { onAssistantModeChange(if (it == 1) "dsh" else "native") },
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "原生助手：直连本机网关，轻量省电。DSH 内核：以独立 Node 进程运行完整的 " +
-                        "DeepSeek Harness 控制台（会话、工具、终端），首次启用会解压内核，占用更多存储与内存。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.ink3,
-                )
-            }
-
-            Spacer(Modifier.height(WbDimens.gap))
-            // ── 服务器功能入口 ──────────────────────────────────────
             SectionHeader(title = "服务器", subtitle = "打开服务端的配置与统计页面")
             val navItems = listOf(
                 Triple("服务器配置", "编辑服务端配置（含密钥，界面已打码）", onOpenConfig),

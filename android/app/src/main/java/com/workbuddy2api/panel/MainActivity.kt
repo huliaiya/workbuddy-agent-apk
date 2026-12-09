@@ -47,89 +47,10 @@ class MainActivity : ComponentActivity() {
         val startTab = intent?.getIntExtra("tab", 0) ?: 0
         val startMode = intent?.getStringExtra("mode") ?: ""
         setContent { WbRoot(startTab, startMode) }
-        runCatching { com.workbuddy2api.panel.dsh.DshManager.get(applicationContext).refreshBinShims() }
-        debugToolchainInstall()
-        debugPluginInstall()
-        debugPluginRemove()
-        debugExec()
+        // 本包只做「账号 + 中转网关」：DSH 内核、工具链/插件安装、调试 shell 入口一律不启动，
+        // 免得在后台触发内核解压或联网装包（那些与本包用途无关）。
     }
 
-    /**
-     * 仅调试包：`adb shell am start -n … --es wbTool git` 直接跑一次工具链安装，
-     * 进度与结果写入 logcat（tag wbTool），无需在界面上点按。
-     */
-    private fun debugToolchainInstall() {
-        if (!BuildConfig.DEBUG) return
-        val id = intent?.getStringExtra("wbTool")?.takeIf { it.isNotBlank() } ?: return
-        Thread({
-            runCatching {
-                val manager = com.workbuddy2api.panel.dsh.DshManager.get(applicationContext)
-                val r = kotlinx.coroutines.runBlocking {
-                    manager.installToolchain(id) { line ->
-                        android.util.Log.i("wbTool", line)
-                    }
-                }
-                android.util.Log.i("wbTool", "RESULT ok=" + r.ok + " msg=" + r.message)
-            }.onFailure { android.util.Log.e("wbTool", "EXCEPTION", it) }
-        }, "wb-toolchain-debug").start()
-    }
-
-    /** 仅调试包：`--es wbPlugin <包名>` 走一次社区插件安装（与界面按钮同一条路径）。 */
-    private fun debugPluginInstall() {
-        if (!BuildConfig.DEBUG) return
-        val pkg = intent?.getStringExtra("wbPlugin")?.takeIf { it.isNotBlank() } ?: return
-        Thread({
-            runCatching {
-                val manager = com.workbuddy2api.panel.dsh.DshManager.get(applicationContext)
-                val r = kotlinx.coroutines.runBlocking { manager.installPlugin(pkg) }
-                android.util.Log.i("wbPlugin", "RESULT ok=" + r.ok + " msg=" + r.output)
-            }.onFailure { android.util.Log.e("wbPlugin", "EXCEPTION", it) }
-        }, "wb-plugin-debug").start()
-    }
-
-    /** 仅调试包：`--es wbPluginRemove <包名>` 走一次社区插件卸载（与界面按钮同一条路径）。 */
-    private fun debugPluginRemove() {
-        if (!BuildConfig.DEBUG) return
-        val pkg = intent?.getStringExtra("wbPluginRemove")?.takeIf { it.isNotBlank() } ?: return
-        Thread({
-            runCatching {
-                val manager = com.workbuddy2api.panel.dsh.DshManager.get(applicationContext)
-                val r = kotlinx.coroutines.runBlocking { manager.uninstallPlugin(pkg) }
-                android.util.Log.i("wbPlugin", "REMOVE ok=" + r.ok + " msg=" + r.output)
-            }.onFailure { android.util.Log.e("wbPlugin", "EXCEPTION", it) }
-        }, "wb-plugin-remove").start()
-    }
-
-    /** 仅调试包：`--es wbExec "<命令>"`，用内核等价环境（应用进程）执行并打印输出。 */
-    private fun debugExec() {
-        if (!BuildConfig.DEBUG) return
-        val cmd = intent?.getStringExtra("wbExec")?.takeIf { it.isNotBlank() } ?: return
-        Thread({
-            runCatching {
-                val home = java.io.File(filesDir, "dsh-home").absolutePath
-                val nlib = applicationInfo.nativeLibraryDir
-                val tusr = home + "/toolchain/usr"
-                val pb = ProcessBuilder("sh", "-c", cmd)
-                pb.redirectErrorStream(true)
-                val e = pb.environment()
-                e["PATH"] = home + "/bin:" + tusr + "/bin:" + nlib + ":/system/bin"
-                e["HOME"] = filesDir.absolutePath
-                e["LD_LIBRARY_PATH"] = nlib
-                e["PREFIX"] = tusr
-                e["WB_DSH_HOME"] = home
-                e["WB_NODE"] = nlib + "/libdshnode.so"
-                e["WB_TOOLCHAIN_BIN"] = tusr + "/bin"
-                e["WB_TOOLS_BIN"] = home + "/tools/node_modules/.bin"
-                e["GIT_EXEC_PATH"] = tusr + "/libexec/git-core"
-                e["GIT_SSL_CAINFO"] = tusr + "/etc/tls/cert.pem"
-                val p = pb.start()
-                val out = p.inputStream.bufferedReader().readText()
-                val code = p.waitFor()
-                android.util.Log.i("wbExec", "exit=" + code)
-                out.lineSequence().take(12).forEach { android.util.Log.i("wbExec", it) }
-            }.onFailure { android.util.Log.e("wbExec", "EXCEPTION", it) }
-        }, "wb-exec-debug").start()
-    }
 
     private fun requestNotificationPermission() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return

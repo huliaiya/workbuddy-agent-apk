@@ -48,7 +48,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.workbuddy2api.panel.agent.MobileTools
 import com.workbuddy2api.panel.data.WbHttpException
 import com.workbuddy2api.panel.data.agent.AgentSession
 import com.workbuddy2api.panel.data.agent.ChatMessage
@@ -124,15 +123,11 @@ internal fun promptPresets(general: String): List<PromptPreset> {
     )
 }
 
-/** 组合最终 system prompt；开启手机操作且无障碍就绪时追加工具协议。 */
+/** 组合最终 system prompt。纯对话助手：不再追加手机操作工具协议。 */
 internal fun buildSystemPrompt(base: String, toolsEnabled: Boolean): String {
-    val core = base.trim().ifBlank {
+    return base.trim().ifBlank {
         "你是一个乐于助人的中文 AI 助手。回答用中文、简洁直接；代码使用 Markdown 围栏。"
     }
-    if (!toolsEnabled) return core
-    val tool = MobileTools.TOOL_PROMPT_ZH.trim()
-    if (tool.isEmpty() || core.contains(tool)) return core
-    return core + "\n\n" + tool
 }
 
 /** 429 / 503 是上游最常见的瞬时限流，重试同一请求即可（最多两次）。 */
@@ -719,10 +714,6 @@ private fun ModelRow(
 internal fun AssistantSettingsSheet(
     initialPrompt: String,
     generalPrompt: String,
-    toolMode: Boolean,
-    toolReady: Boolean,
-    onToolModeChange: (Boolean) -> Unit,
-    onOpenAccessibility: () -> Unit,
     onSave: (String) -> Unit,
     onOpenAccounts: () -> Unit,
     onOpenLogs: () -> Unit,
@@ -781,50 +772,6 @@ internal fun AssistantSettingsSheet(
                     prompt = presets[index].prompt
                 },
             )
-
-            Spacer(Modifier.height(14.dp))
-            HorizontalDivider(color = c.lineSoft)
-            Spacer(Modifier.height(12.dp))
-
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "手机操作",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = c.ink,
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "允许助手读取屏幕、点击与输入（需要无障碍权限）",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = c.ink3,
-                    )
-                }
-                Switch(checked = toolMode, onCheckedChange = onToolModeChange)
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(7.dp)
-                        .clip(CircleShape)
-                        .background(if (toolReady) c.ok else c.warn),
-                )
-                Spacer(Modifier.width(7.dp))
-                Text(
-                    text = if (toolReady) {
-                        "无障碍服务已连接，手机操作可用"
-                    } else {
-                        "未开启无障碍服务，手机操作不可用"
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (toolReady) c.ok else c.warn,
-                    modifier = Modifier.weight(1f),
-                )
-                if (!toolReady) {
-                    WbButton(text = "去开启", onClick = onOpenAccessibility)
-                }
-            }
 
             Spacer(Modifier.height(14.dp))
             HorizontalDivider(color = c.lineSoft)
